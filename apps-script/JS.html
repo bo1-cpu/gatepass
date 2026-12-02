@@ -60,7 +60,16 @@ const modal = id => bootstrap.Modal.getOrCreateInstance(document.getElementById(
 /* ============================================================
  *  AUTH
  * ============================================================ */
+/** Company logo (from Logo.html): fill every logo image; hide the fallback icons */
+function applyLogo() {
+  const L = window.BRAND_LOGO || {};
+  $$('img.brand-wide').forEach(i => { if (L.wide) i.src = L.wide; else i.remove(); });
+  $$('img.brand-mark').forEach(i => { if (L.mark) i.src = L.mark; else i.remove(); });
+  if (L.wide || L.mark) $$('.brand-fallback').forEach(e => e.remove());
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+  applyLogo();
   bindUI();
   const t = load('vms_token');
   if (t) {
@@ -444,7 +453,9 @@ function passHtml(v, photoSrc) {
     ['Check-in', fmtDT(v.inTime)], ['Check-out', v.outTime ? fmtDT(v.outTime) : '______________'], ['GPS', geo]]
     .filter(r => r[1] !== '' && r[1] !== undefined && r[1] !== null);
   return '<div class="gp">' +
-      '<div class="gp-head"><div class="co">' + esc(S.config.companyName) + '</div><div class="tt">VISITOR GATE PASS</div></div>' +
+      ((window.BRAND_LOGO || {}).wide
+        ? '<div class="gp-brand"><img class="gp-logo" src="' + window.BRAND_LOGO.wide + '" alt=""><div class="gp-title"><div class="tt">VISITOR<br>GATE PASS</div><div class="co">' + esc(S.config.companyName) + '</div></div></div>'
+        : '<div class="gp-head"><div class="co">' + esc(S.config.companyName) + '</div><div class="tt">VISITOR GATE PASS</div></div>') +
       '<div class="gp-body">' +
         '<div class="gp-left"><img class="gp-photo" src="' + (photoSrc || '') + '" alt="">' +
           '<div class="gp-qr"><img class="gp-qr-img" alt="QR"></div></div>' +
