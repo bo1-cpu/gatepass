@@ -1,0 +1,60 @@
+# Builds the Android app (APK + AAB). Download them from the run's "Artifacts" section.
+name: Build Android app
+
+on:
+  push:
+    branches: [main]
+    paths: ['android/**', '.github/workflows/android.yml']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      - name: Signing key
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "Using your signing key."
+          else
+            echo "::warning::No signing key secrets found – this build uses a temporary TEST key. Add the 4 secrets before giving the app to staff (see README)."
+          fi
+
+      - name: Build
+        working-directory: android
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          REPO="${{ github.event.repository.name }}"
+          if [ "$REPO" = "$OWNER.github.io" ]; then APP_URL="https://$OWNER.github.io/"; else APP_URL="https://$OWNER.github.io/$REPO/"; fi
+          echo "App will open: $APP_URL"
+          gradle --no-daemon assembleRelease bundleRelease -PappUrl="$APP_URL" -PversionCode=${{ github.run_number }}
+
+      - name: Rename outputs
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/*.apk "out/GatePass-v${{ github.run_number }}.apk"
+          cp android/app/build/outputs/bundle/release/*.aab "out/GatePass-v${{ github.run_number }}.aab"
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GatePass-Android-v${{ github.run_number }}
+          path: out/
+          retention-days: 90
