@@ -1,0 +1,1306 @@
+<script>
+/* ============================================================
+ *  Visitor Gate Pass – client
+ * ============================================================ */
+const S = {
+  token: null, user: null, config: null, page: null,
+  visitors: [], filtered: [], visPage: 1, PAGE: 50,
+  inside: [], charts: {}, photoCache: {}, photoPending: {},
+  stream: null, facing: 'environment', raw: null, rawTime: null, photo: null, geo: null,
+  report: null, admin: null, dashTimer: null, tickTimer: null,
+  pending: null, submitting: false, currentPass: null,
+  counts: null, pollTimer: null, gate: null
+};
+const IS_TOUCH = window.matchMedia('(pointer: coarse)').matches;
+const FIELD_LABELS = { email: 'Email', company: 'Company', address: 'Address', purpose: 'Purpose', idType: 'ID proof type', idNo: 'ID proof no.', vehicleNo: 'Vehicle no.', remarks: 'Remarks' };
+const $ = (s, r) => (r || document).querySelector(s);
+const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+const esc = v => String(v === null || v === undefined ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = n => String(n).padStart(2, '0');
+const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+
+function fmtDT(ms) {
+  if (!ms) return '—';
+  const d = new Date(ms); let h = d.getHours(); const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12;
+  return pad(d.getDate()) + '-' + MON[d.getMonth()] + '-' + d.getFullYear() + ' ' + pad(h) + ':' + pad(d.getMinutes()) + ' ' + ap;
+}
+function fmtTime(ms) { if (!ms) return '—'; const d = new Date(ms); let h = d.getHours(); const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12; return pad(h) + ':' + pad(d.getMinutes()) + ' ' + ap; }
+function fmtMin(m) { if (m === '' || m === null || m === undefined) return '—'; m = Number(m); const h = Math.floor(m / 60); return (h ? h + 'h ' : '') + (m % 60) + 'm'; }
+function liveDur(ms) { const s = Math.max(0, Math.floor((Date.now() - ms) / 1000)); return pad(Math.floor(s / 3600)) + ':' + pad(Math.floor(s % 3600 / 60)) + ':' + pad(s % 60); }
+function isoDay(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+function mapUrl(lat, lng) { return 'https://www.google.com/maps?q=' + lat + ',' + lng; }
+function hasGeo(lat, lng) { return lat !== '' && lat !== null && lng !== '' && lng !== null && !isNaN(lat) && !isNaN(lng); }
+
+/* ---------- server bridge ---------- */
+function api(fn, ...args) {
+  return new Promise((resolve, reject) => {
+    google.script.run
+      .withSuccessHandler(resolve)
+      .withFailureHandler(err => {
+        const msg = String((err && err.message) || err).replace(/^(Exception|Error):\s*/, '');
+        if (msg.indexOf('SESSION_EXPIRED') >= 0) { forceLogout(); toast('Session expired – please sign in again.', 'warning'); }
+        reject(new Error(msg));
+      })[fn](...args);
+  });
+}
+function loading(on, text) { $('#loader').classList.toggle('d-none', !on); $('#loaderText').textContent = text || 'Loading…'; }
+function toast(msg, type) {
+  const el = document.createElement('div');
+  el.className = 'toast align-items-center text-bg-' + (type || 'success') + ' border-0';
+  el.innerHTML = '<div class="d-flex"><div class="toast-body">' + esc(msg) + '</div><button class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button></div>';
+  $('#toastBox').appendChild(el);
+  const t = new bootstrap.Toast(el, { delay: 4000 }); t.show();
+  el.addEventListener('hidden.bs.toast', () => el.remove());
+}
+function btnBusy(btn, on) { if (!btn) return; btn.disabled = on; const sp = btn.querySelector('.spinner-border'); if (sp) sp.classList.toggle('d-none', !on); }
+function store(k, v) { try { v === null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, v); } catch (e) {} }
+function load(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
+const modal = id => bootstrap.Modal.getOrCreateInstance(document.getElementById(id));
+
+/* ============================================================
+ *  AUTH
+ * ============================================================ */
+document.addEventListener('DOMContentLoaded', () => {
+  bindUI();
+  const t = load('vms_token');
+  if (t) {
+    api('resume', t).then(startApp).catch(() => { store('vms_token', null); showLogin(); });
+  } else showLogin();
+});
+
+function showLogin() { loading(false); $('#appView').classList.add('d-none'); $('#loginView').classList.remove('d-none'); $('#loginUser').focus(); }
+
+function startApp(res) {
+  S.token = res.token; S.user = res.user; S.config = res.config;
+  store('vms_token', S.token);
+  $('#loginView').classList.add('d-none'); $('#appView').classList.remove('d-none');
+  $('#userName').textContent = S.user.name || S.user.username;
+  $('#userRole').textContent = S.user.role;
+  $$('.admin-only').forEach(e => e.classList.toggle('d-none', S.user.role !== 'Admin'));
+  applyConfig();
+  loading(false);
+  S.counts = null;
+  go(S.user.role === 'User' ? 'gate' : 'dashboard');
+  refreshInsideBadge();
+  clearInterval(S.pollTimer);
+  S.pollTimer = setInterval(refreshInsideBadge, 20000);
+  clearInterval(S.tickTimer);
+  S.tickTimer = setInterval(tick, 1000);
+}
+
+function applyConfig() {
+  const c = S.config;
+  $('#brandName').textContent = c.companyName;
+  document.title = c.companyName + ' – Gate Pass';
+  const opts = (arr, first) => (first !== undefined ? '<option value="">' + first + '</option>' : '') + arr.map(x => '<option>' + esc(x) + '</option>').join('');
+  $('#fVisitType').innerHTML = opts(c.visitTypes, 'Select…');
+  $('#fIdType').innerHTML = opts(c.idTypes, '—');
+  $('#fLM').innerHTML = opts(c.leadManagers, 'Select…');
+  $('#flLM').innerHTML = opts(c.leadManagers, 'All');
+  $('#flType').innerHTML = opts(c.visitTypes, 'All');
+  if (S.user.role === 'User') { $('#fLM').value = S.user.leadManager; $('#fLM').disabled = true; }
+  $$('.req-photo').forEach(e => e.classList.toggle('d-none', !c.requirePhoto));
+  $$('.req-loc').forEach(e => e.classList.toggle('d-none', !c.requireLocation));
+  $$('.mand').forEach(e => e.classList.toggle('d-none', (c.mandatory || []).indexOf(e.dataset.f) < 0));
+}
+
+function forceLogout() {
+  store('vms_token', null); S.token = null; stopCamera();
+  clearInterval(S.dashTimer); clearInterval(S.tickTimer); clearInterval(S.pollTimer);
+  $$('.modal.show').forEach(m => bootstrap.Modal.getInstance(m).hide());
+  showLogin();
+}
+
+/* ============================================================
+ *  NAVIGATION
+ * ============================================================ */
+function go(page) {
+  if (page === 'admin' && S.user.role !== 'Admin') return;
+  S.page = page;
+  $$('.page').forEach(p => p.classList.add('d-none'));
+  $('#page-' + page).classList.remove('d-none');
+  $$('#mainNav .nav-link[data-page]').forEach(a => a.classList.toggle('active', a.dataset.page === page));
+  const nav = $('#mainNav'); if (nav.classList.contains('show')) bootstrap.Collapse.getOrCreateInstance(nav).hide();
+  clearInterval(S.dashTimer);
+  if (page !== 'entry') stopCamera();
+  $$('.fab').forEach(f => f.classList.toggle('d-none', page === 'entry'));
+  window.scrollTo(0, 0);
+  if (page === 'dashboard') { loadDashboard(); S.dashTimer = setInterval(() => loadDashboard(true), 60000); }
+  if (page === 'entry') initEntry();
+  if (page === 'inside') loadInside();
+  if (page === 'gate') loadGate();
+  if (page === 'visitors') { if (!$('#flFrom').value && !$('#flTo').value) setRange('7', false); loadVisitors(); }
+  if (page === 'reports') { if (!$('#rpFrom').value) { const d = new Date(); $('#rpFrom').value = isoDay(new Date(d.getFullYear(), d.getMonth(), 1)); $('#rpTo').value = isoDay(d); } runReport(); }
+  if (page === 'admin') loadAdmin();
+}
+
+/** Android back button: close an open window / go back to the home page. Returns true if handled. */
+window.appBack = function () {
+  const open = $$('.modal.show');
+  if (open.length) { bootstrap.Modal.getInstance(open[open.length - 1]).hide(); return true; }
+  const nav = $('#mainNav'); if (nav && nav.classList.contains('show')) { bootstrap.Collapse.getOrCreateInstance(nav).hide(); return true; }
+  const home = S.user ? (S.user.role === 'User' ? 'gate' : 'dashboard') : null;
+  if (home && S.page && S.page !== home) { go(home); return true; }
+  return false;
+};
+
+function tick() {
+  $$('.live-dur[data-in]').forEach(el => el.textContent = liveDur(Number(el.dataset.in)));
+}
+
+/* ============================================================
+ *  DASHBOARD
+ * ============================================================ */
+const PALETTE = ['#2563eb', '#16a34a', '#f59e0b', '#dc2626', '#7c3aed', '#0891b2', '#db2777', '#65a30d', '#ea580c', '#475569'];
+
+function loadDashboard(silent) {
+  if (!silent) loading(true, 'Loading dashboard…');
+  api('getDashboard', S.token).then(d => {
+    loading(false);
+    $('#dashUpdated').textContent = 'Updated ' + fmtDT(d.generatedAt);
+    $('#kpiGrid').innerHTML = d.kpis.map(k =>
+      '<div class="col"><div class="card kpi h-100 cursor" style="border-left-color:var(--bs-' + k.color + ')" data-kpi="' + k.key + '"><div class="card-body d-flex justify-content-between align-items-center">' +
+      '<div><div class="kpi-val text-' + k.color + '">' + k.value + '</div><div class="kpi-lbl">' + esc(k.label) + '</div></div>' +
+      '<i class="bi ' + k.icon + ' kpi-ic text-' + k.color + '"></i></div></div></div>').join('');
+    const ins = d.kpis.find(k => k.key === 'inside'); if (ins) setInsideBadge(ins.value);
+
+    chart('chTrend', 'line', d.charts.trend.labels, d.charts.trend.values, { fill: true });
+    chart('chType', 'doughnut', d.charts.visitType.labels, d.charts.visitType.values);
+    chart('chLM', 'bar', d.charts.leadManager.labels, d.charts.leadManager.values, { horizontal: true });
+    chart('chCat', 'pie', d.charts.category.labels, d.charts.category.values);
+    chart('chHour', 'bar', d.charts.hourly.labels, d.charts.hourly.values);
+
+    $('#recentTable').innerHTML = '<thead><tr><th>ID</th><th>Name</th><th>Phone</th><th>Person to Meet</th><th>Type</th><th>In</th><th>Status</th></tr></thead><tbody>' +
+      (d.recent.length ? d.recent.map(v => '<tr class="cursor" data-view="' + esc(v.id) + '"><td class="fw-semibold">' + esc(v.id) + '</td><td>' + esc(v.name) + '</td><td>' + esc(v.phone) +
+        '</td><td>' + esc(v.leadManager) + '</td><td>' + esc(v.visitType) + '</td><td>' + fmtDT(v.inTime || v.at) + '</td><td>' + statusBadge(v.status) + '</td></tr>').join('')
+        : '<tr><td colspan="7" class="text-center text-muted py-3">No visitors yet</td></tr>') + '</tbody>';
+  }).catch(e => { loading(false); if (!silent) toast(e.message, 'danger'); });
+}
+
+function chart(id, type, labels, values, o) {
+  o = o || {};
+  if (S.charts[id]) S.charts[id].destroy();
+  const round = type === 'pie' || type === 'doughnut';
+  S.charts[id] = new Chart(document.getElementById(id), {
+    type: type,
+    data: { labels: labels, datasets: [{
+      data: values, label: 'Visitors',
+      backgroundColor: round ? PALETTE : (type === 'line' ? 'rgba(37,99,235,.15)' : '#2563eb'),
+      borderColor: round ? '#fff' : '#2563eb', borderWidth: round ? 2 : 2,
+      fill: !!o.fill, tension: .3, borderRadius: type === 'bar' ? 4 : 0, pointRadius: type === 'line' ? 2 : 0
+    }] },
+    options: {
+      responsive: true, maintainAspectRatio: false, indexAxis: o.horizontal ? 'y' : 'x',
+      plugins: { legend: { display: round, position: 'bottom', labels: { boxWidth: 12 } } },
+      scales: round ? {} : { x: { grid: { display: false }, ticks: { precision: 0 } }, y: { beginAtZero: true, ticks: { precision: 0 } } }
+    }
+  });
+}
+
+const ST_COLOR = { 'Pending Approval': 'warning text-dark', 'Approved': 'success', 'Rejected': 'danger', 'Cancelled': 'secondary', 'Inside': 'primary', 'Released': 'info text-dark', 'Checked Out': 'dark' };
+function statusBadge(s) { return '<span class="badge bg-' + (ST_COLOR[s] || 'secondary') + '">' + esc(s) + '</span>'; }
+const isSecurity = () => S.user.role !== 'User';
+const isHost = v => S.user.role === 'User' && S.user.leadManager && S.user.leadManager === v.leadManager;
+const canDecide = v => S.user.role === 'Admin' || isHost(v);
+const onPremises = v => v.status === 'Inside' || v.status === 'Released';
+function catBadge(c) { return c === 'New' ? '<span class="badge bg-info-subtle text-info-emphasis">New</span>' : '<span class="badge bg-warning-subtle text-warning-emphasis">Existing</span>'; }
+
+/* ============================================================
+ *  NEW ENTRY – camera, geo, form
+ * ============================================================ */
+function initEntry() {
+  if (!S.geo) getLocation();
+  // phones: native camera ("Take Photo") is reliable; live camera is optional
+  if (!IS_TOUCH && !S.photo && !S.stream) startCamera();
+  if (IS_TOUCH && !S.photo) setCam('Tap Take Photo', 'secondary');
+}
+
+async function startCamera() {
+  stopCamera();
+  setCam('Starting…', 'warning');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { camFail('Camera API not available in this browser.'); return; }
+  try {
+    S.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: S.facing, width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
+    const v = $('#camVideo');
+    v.srcObject = S.stream;
+    await v.play().catch(() => {});
+    v.classList.remove('d-none'); $('#camPreview').classList.add('d-none'); $('#camPlaceholder').classList.add('d-none');
+    $('#btnCamStart').classList.add('d-none'); $('#btnCapture').classList.remove('d-none'); $('#btnSwitch').classList.remove('d-none'); $('#btnRetake').classList.add('d-none');
+    setCam('Live', 'success');
+  } catch (e) {
+    camFail(e.name === 'NotAllowedError' ? 'Camera permission denied.' : 'Camera not available (' + e.name + ').');
+  }
+}
+function camFail(msg) {
+  setCam('Unavailable', 'danger');
+  $('#camHint').innerHTML = '<span class="text-danger">' + esc(msg) + '</span> Use <b>' + (IS_TOUCH ? 'Take Photo' : 'Upload photo') + '</b> instead.';
+  $('#btnCamStart').classList.remove('d-none');
+}
+function stopCamera() {
+  if (S.stream) { S.stream.getTracks().forEach(t => t.stop()); S.stream = null; }
+  const v = $('#camVideo'); if (v) { v.srcObject = null; v.classList.add('d-none'); }
+  $('#btnCapture') && $('#btnCapture').classList.add('d-none');
+  $('#btnSwitch') && $('#btnSwitch').classList.add('d-none');
+}
+function setCam(t, c) { const b = $('#camStatus'); b.textContent = t; b.className = 'badge bg-' + c; }
+
+function capture() {
+  const v = $('#camVideo');
+  if (!v.videoWidth) { toast('Camera not ready yet', 'warning'); return; }
+  setRaw(v, v.videoWidth, v.videoHeight, false);
+  stopCamera();
+}
+
+function setRaw(source, w, h, mirror) {
+  const MAX = 960, sc = Math.min(1, MAX / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * sc); c.height = Math.round(h * sc);
+  const ctx = c.getContext('2d');
+  if (mirror) { ctx.translate(c.width, 0); ctx.scale(-1, 1); }
+  ctx.drawImage(source, 0, 0, c.width, c.height);
+  S.raw = c; S.rawTime = new Date();
+  renderPhoto();
+  $('#camPreview').classList.remove('d-none'); $('#camPlaceholder').classList.add('d-none');
+  $('#btnCamStart').classList.add('d-none'); $('#btnRetake').classList.remove('d-none');
+  setCam('Captured', 'primary');
+}
+
+/** Draw raw photo + timestamp/GPS watermark */
+function renderPhoto() {
+  if (!S.raw) return;
+  const c = document.createElement('canvas');
+  c.width = S.raw.width; c.height = S.raw.height;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(S.raw, 0, 0);
+  const W = c.width, H = c.height;
+  const fs = Math.max(13, Math.round(W / 38));
+  const lines = [];
+  lines.push((S.config.companyName || '') + '  •  VISITOR CHECK-IN');
+  const d = S.rawTime; let hh = d.getHours(); const ap = hh >= 12 ? 'PM' : 'AM'; hh = hh % 12 || 12;
+  lines.push('📅 ' + pad(d.getDate()) + ' ' + MON[d.getMonth()] + ' ' + d.getFullYear() + '  🕒 ' + pad(hh) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + ' ' + ap);
+  if (S.geo) lines.push('📍 Lat ' + S.geo.lat.toFixed(6) + ', Long ' + S.geo.lng.toFixed(6) + '  (±' + Math.round(S.geo.accuracy) + ' m)');
+  else lines.push('📍 Location not available');
+  const lh = fs * 1.35, boxH = lh * lines.length + fs * .8;
+  ctx.fillStyle = 'rgba(0,0,0,.55)';
+  ctx.fillRect(0, H - boxH, W, boxH);
+  ctx.fillStyle = '#fff'; ctx.textBaseline = 'top';
+  lines.forEach((t, i) => { ctx.font = (i === 0 ? 'bold ' : '') + fs + 'px Arial, sans-serif'; ctx.fillText(t, fs * .6, H - boxH + fs * .4 + i * lh); });
+  S.photo = c.toDataURL('image/jpeg', 0.78);
+  $('#camPreview').src = S.photo;
+}
+
+function onPhotoFile(e) {
+  const f = e.target.files && e.target.files[0];
+  if (!f) return;
+  stopCamera();
+  const img = new Image();
+  img.onload = () => { setRaw(img, img.naturalWidth, img.naturalHeight, false); URL.revokeObjectURL(img.src); };
+  img.onerror = () => toast('Could not read that image', 'danger');
+  img.src = URL.createObjectURL(f);
+  e.target.value = '';
+  if (!S.geo) getLocation();
+}
+
+function getLocation(cb) {
+  const st = $('#geoStatus');
+  if (!navigator.geolocation) { st.textContent = 'Not supported'; st.className = 'badge bg-danger'; cb && cb(null); return; }
+  st.textContent = 'Locating…'; st.className = 'badge bg-warning';
+  navigator.geolocation.getCurrentPosition(p => {
+    S.geo = { lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy, time: Date.now() };
+    $('#geoLat').textContent = S.geo.lat.toFixed(6);
+    $('#geoLng').textContent = S.geo.lng.toFixed(6);
+    $('#geoAcc').textContent = '±' + Math.round(S.geo.accuracy) + ' m';
+    $('#geoTime').textContent = fmtTime(S.geo.time);
+    const a = $('#geoMapLink'); a.href = mapUrl(S.geo.lat, S.geo.lng); a.classList.remove('d-none');
+    st.textContent = 'Captured'; st.className = 'badge bg-success';
+    renderPhoto(); // re-stamp with coordinates
+    cb && cb(S.geo);
+  }, err => {
+    st.textContent = err.code === 1 ? 'Permission denied' : 'Unavailable'; st.className = 'badge bg-danger';
+    cb && cb(null);
+  }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+}
+
+let phoneTimer = null;
+function onPhoneInput() {
+  clearTimeout(phoneTimer);
+  const p = $('#fPhone').value.replace(/\D/g, '');
+  $('#phoneInfo').innerHTML = '';
+  if (p.length < 10) return;
+  phoneTimer = setTimeout(() => {
+    $('#phoneInfo').innerHTML = '<span class="text-muted">Checking…</span>';
+    api('lookupByPhone', S.token, p).then(r => {
+      if (!r) { $('#phoneInfo').innerHTML = '<span class="badge bg-info-subtle text-info-emphasis">New visitor</span>'; return; }
+      const f = $('#entryForm');
+      ['name', 'email', 'company', 'address', 'idType', 'idNo', 'vehicleNo'].forEach(k => { if (r[k] && !f.elements[k].value) f.elements[k].value = r[k]; });
+      $('#phoneInfo').innerHTML = '<span class="badge bg-warning-subtle text-warning-emphasis">Returning visitor</span> <span class="text-muted">' + r.visits + ' visit(s), last ' + fmtDT(r.lastVisit) + '</span>' +
+        (r.inside ? ' <span class="badge bg-danger">Already inside!</span>' : '');
+    }).catch(() => { $('#phoneInfo').innerHTML = ''; });
+  }, 400);
+}
+
+function resetEntry() {
+  const f = $('#entryForm');
+  f.reset(); f.classList.remove('was-validated');
+  $$('.is-invalid', f).forEach(el => el.classList.remove('is-invalid'));
+  $('#phoneInfo').innerHTML = '';
+  if (S.user.role === 'User') $('#fLM').value = S.user.leadManager;
+  stopCamera();
+  S.raw = null; S.photo = null; S.pending = null;
+  $('#camPreview').classList.add('d-none'); $('#camPreview').removeAttribute('src');
+  $('#camPlaceholder').classList.remove('d-none'); $('#btnRetake').classList.add('d-none');
+  $('#btnCamStart').classList.remove('d-none'); setCam('Camera off', 'secondary');
+  $('#camHint').textContent = 'Photo is stamped with date, time and GPS coordinates.';
+  // fresh GPS for every visitor
+  S.geo = null;
+  ['#geoLat', '#geoLng', '#geoAcc', '#geoTime'].forEach(id => $(id).textContent = '—');
+  $('#geoMapLink').classList.add('d-none');
+  $('#geoStatus').textContent = 'Waiting…'; $('#geoStatus').className = 'badge bg-secondary';
+}
+
+/** Start a fresh entry for the next visitor */
+function newVisitor() {
+  resetEntry();
+  go('entry');
+  setTimeout(() => $('#fPhone').focus(), 300);
+}
+
+/** Step 1: validate everything and show a review screen. Nothing is saved yet. */
+function reviewEntry() {
+  if (S.submitting) return;
+  const f = $('#entryForm');
+  const d = {}; Array.from(f.elements).forEach(el => { if (el.name) d[el.name] = el.value.trim(); });
+  if (S.user.role === 'User') d.leadManager = S.user.leadManager;
+
+  $$('.is-invalid', f).forEach(el => el.classList.remove('is-invalid'));
+  const bad = [], mark = n => { const el = f.elements[n]; if (el) el.classList.add('is-invalid'); };
+  if (d.phone.replace(/\D/g, '').length < 10) { bad.push('Mobile number (10 digits)'); mark('phone'); }
+  if (!d.name) { bad.push('Name'); mark('name'); }
+  if (!d.visitType) { bad.push('Visit type'); mark('visitType'); }
+  if (!d.leadManager) { bad.push('Person to Meet'); mark('leadManager'); }
+  (S.config.mandatory || []).forEach(k => { if (!d[k]) { bad.push(FIELD_LABELS[k] || k); mark(k); } });
+  if (S.config.requirePhoto && !S.photo) bad.push('Photo');
+  if (S.config.requireLocation && !S.geo) bad.push('GPS location (allow location, then tap Refresh location)');
+  if (bad.length) {
+    toast('Please complete: ' + bad.join(', '), 'warning');
+    const first = $('.is-invalid', f);
+    if (first) { first.scrollIntoView({ behavior: 'smooth', block: 'center' }); first.focus(); }
+    else if (!S.photo) $('#camStatus').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
+  d.photo = S.photo || '';
+  if (S.geo) { d.lat = S.geo.lat; d.lng = S.geo.lng; d.accuracy = Math.round(S.geo.accuracy); }
+  d.clientRef = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  S.pending = d;
+
+  const R = (l, v) => v ? '<tr><td class="text-muted pe-2">' + l + '</td><td class="fw-semibold">' + esc(v) + '</td></tr>' : '';
+  $('#reviewBody').innerHTML =
+    '<div class="d-flex gap-3 flex-wrap">' +
+      (d.photo ? '<img src="' + d.photo + '" class="rounded border" style="width:140px;height:auto;align-self:flex-start">' : '<div class="text-danger small">No photo</div>') +
+      '<table class="small flex-grow-1">' +
+        R('Mobile', d.phone) + R('Name', d.name) + R('Email', d.email) + R('Company', d.company) + R('Address', d.address) +
+        R('Visit type', d.visitType) + R('Person to Meet', d.leadManager) + R('Purpose', d.purpose) + R('Persons', d.persons) +
+        R('ID proof', [d.idType, d.idNo].filter(Boolean).join(' – ')) + R('Vehicle', d.vehicleNo) + R('Remarks', d.remarks) +
+        R('GPS', S.geo ? S.geo.lat.toFixed(6) + ', ' + S.geo.lng.toFixed(6) + ' (±' + Math.round(S.geo.accuracy) + ' m)' : '') +
+      '</table>' +
+    '</div>';
+  modal('reviewModal').show();
+}
+
+/** Step 2: user confirmed → save and generate pass */
+function confirmEntry() {
+  const d = S.pending;
+  if (!d || S.submitting) return;
+  S.submitting = true;
+  const btn = $('#btnConfirmEntry'); btnBusy(btn, true);
+  api('registerVisitor', S.token, d).then(v => {
+    S.submitting = false; btnBusy(btn, false);
+    if (d.photo) S.photoCache[v.id] = d.photo;
+    toast((v.status === 'Inside' ? 'Checked in: ' : 'Registered: ') + v.id + ' – ' + v.name);
+    const rm = $('#reviewModal');
+    rm.addEventListener('hidden.bs.modal', () => v.status === 'Inside' ? showPass(v) : showWaiting(v), { once: true });
+    modal('reviewModal').hide();
+    resetEntry();
+    refreshInsideBadge();
+  }).catch(err => { S.submitting = false; btnBusy(btn, false); toast(err.message, 'danger'); });
+}
+
+/** Enter / "Go" on a phone keyboard moves to the next field instead of submitting */
+function entryKeydown(e) {
+  if (e.key !== 'Enter' || e.target.tagName === 'TEXTAREA') return;
+  e.preventDefault();
+  const els = Array.from($('#entryForm').elements).filter(el => el.name && !el.disabled && el.type !== 'hidden');
+  const i = els.indexOf(e.target);
+  if (i >= 0 && i < els.length - 1) els[i + 1].focus(); else e.target.blur();
+}
+
+/* ============================================================
+ *  GATE PASS
+ * ============================================================ */
+function passHtml(v, photoSrc) {
+  const geo = hasGeo(v.lat, v.lng) ? Number(v.lat).toFixed(6) + ', ' + Number(v.lng).toFixed(6) : '';
+  const rows = [['Name', v.name], ['Mobile', v.phone], ['Company', v.company], ['Person to Meet', v.leadManager], ['Visit type', v.visitType],
+    ['Purpose', v.purpose], ['Persons', v.persons], ['Vehicle', v.vehicleNo], ['ID proof', [v.idType, v.idNo].filter(Boolean).join(' – ')],
+    ['Check-in', fmtDT(v.inTime)], ['Check-out', v.outTime ? fmtDT(v.outTime) : '______________'], ['GPS', geo]]
+    .filter(r => r[1] !== '' && r[1] !== undefined && r[1] !== null);
+  return '<div class="gp">' +
+      '<div class="gp-head"><div class="co">' + esc(S.config.companyName) + '</div><div class="tt">VISITOR GATE PASS</div></div>' +
+      '<div class="gp-body">' +
+        '<div class="gp-left"><img class="gp-photo" src="' + (photoSrc || '') + '" alt="">' +
+          '<div class="gp-qr"><img class="gp-qr-img" alt="QR"></div></div>' +
+        '<div class="gp-right"><div class="gp-id">' + esc(v.id) + '</div><table>' +
+          rows.map(r => '<tr><td>' + r[0] + '</td><td><b>' + esc(r[1]) + '</b></td></tr>').join('') +
+        '</table></div>' +
+      '</div>' +
+      '<div class="gp-sign"><span>Visitor signature</span><span>Security</span><span>Host signature</span></div>' +
+      '<div class="gp-foot">Valid only on ' + fmtDT(v.inTime).slice(0, 11) + '. Wear this pass visibly and return it at the gate while leaving. Visitor: ' + esc(v.category) + '</div>' +
+    '</div>';
+}
+
+/** QR as a data-URL image (works in the print window too) */
+function qrDataUrl(text) {
+  try {
+    const box = document.createElement('div');
+    new QRCode(box, { text: String(text), width: 160, height: 160, correctLevel: QRCode.CorrectLevel.M });
+    const c = box.querySelector('canvas');
+    return c ? c.toDataURL('image/png') : '';
+  } catch (e) { return ''; }
+}
+
+function showPass(v) {
+  S.currentPass = v;
+  $('#passPrint').innerHTML = passHtml(v, S.photoCache[v.id] || '');
+  const q = qrDataUrl(v.id); $$('#passPrint .gp-qr-img').forEach(i => q ? i.src = q : i.remove());
+  if (!S.photoCache[v.id] && v.photoId) getPhotoFor(v.id).then(src => { const i = $('#passPrint .gp-photo'); if (i && src) i.src = src; });
+  modal('passModal').show();
+}
+
+/**
+ * Print in a separate window (Apps Script runs inside a frame, so printing the frame
+ * is unreliable – especially on phones). The pass is centred on an A4 page.
+ */
+function printPass(v) {
+  v = v || S.currentPass; if (!v) return;
+  const nativeApp = window.AndroidApp && window.AndroidApp.printHtml;   // inside the Android app: use Android printing
+  const w = nativeApp ? null : window.open('', '_blank');   // must open synchronously on the tap, or it is blocked
+  const build = photo => {
+    const css = Array.from(document.querySelectorAll('style')).map(s => s.textContent).join('\n');
+    const q = qrDataUrl(v.id);
+    return '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+      '<title>Gate Pass ' + esc(v.id) + '</title><style>' + css + '\n' + PRINT_PAGE_CSS + '</style></head><body class="print-page">' +
+      '<div class="pp-bar"><button onclick="window.print()">🖨 Print / Save as PDF</button><button onclick="window.close()">Close</button></div>' +
+      '<div class="pp-sheet">' + passHtml(v, photo).replace('<img class="gp-qr-img" alt="QR">', q ? '<img class="gp-qr-img" alt="QR" src="' + q + '">' : '') + '</div>' +
+      '<scr' + 'ipt>window.onload=function(){setTimeout(function(){window.print();},500);};</scr' + 'ipt></body></html>';
+  };
+  const fallback = photo => {     // popup blocked → print inside the app, centred
+    $('#printArea').innerHTML = '<div class="pp-sheet">' + passHtml(v, photo) + '</div>';
+    const q = qrDataUrl(v.id); $$('#printArea .gp-qr-img').forEach(i => q ? i.src = q : i.remove());
+    document.body.classList.add('printing-pass');
+    setTimeout(() => { window.print(); setTimeout(() => document.body.classList.remove('printing-pass'), 1000); }, 400);
+  };
+  if (w) { try { w.document.write('<p style="font-family:sans-serif;padding:20px">Preparing gate pass…</p>'); } catch (e) {} }
+  (v.photoId && !S.photoCache[v.id] ? getPhotoFor(v.id) : Promise.resolve(S.photoCache[v.id] || '')).then(photo => {
+    if (nativeApp) { window.AndroidApp.printHtml(build(photo), 'Gate Pass ' + v.id); return; }
+    if (!w) { fallback(photo); return; }
+    try { w.document.open(); w.document.write(build(photo)); w.document.close(); }
+    catch (e) { try { w.close(); } catch (x) {} fallback(photo); }
+  });
+}
+
+const PRINT_PAGE_CSS = `
+  @page { size: A4 portrait; margin: 0; }
+  html, body.print-page { margin: 0; background: #e5e7eb; }
+  .pp-bar { position: sticky; top: 0; display: flex; gap: 8px; justify-content: center; padding: 10px; background: #1e3a8a; }
+  .pp-bar button { font-size: 16px; padding: 8px 16px; border: 0; border-radius: 6px; background: #fff; color: #1e3a8a; font-weight: 600; }
+  .pp-sheet { width: 210mm; min-height: 297mm; margin: 12px auto; background: #fff; display: flex; align-items: center; justify-content: center; box-sizing: border-box; }
+  .pp-sheet .gp { width: 130mm; }
+  @media screen and (max-width: 800px) { .pp-sheet { width: 100%; min-height: 0; padding: 12px; margin: 0; } .pp-sheet .gp { width: 100%; max-width: 130mm; } }
+  @media print {
+    html, body.print-page { background: #fff; }
+    .pp-bar { display: none !important; }
+    .pp-sheet { width: 210mm; height: 297mm; min-height: 0; margin: 0; padding: 0; }
+    .pp-sheet .gp { width: 130mm; }
+    * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  }`;
+
+function getPhotoFor(id, which) {
+  const key = id + (which === 'out' ? ':out' : '');
+  if (S.photoCache[key]) return Promise.resolve(S.photoCache[key]);
+  if (S.photoPending[key]) return S.photoPending[key];
+  const p = api('getPhoto', S.token, id, which || 'in').then(src => { S.photoCache[key] = src; delete S.photoPending[key]; return src; })
+    .catch(() => { delete S.photoPending[key]; return ''; });
+  S.photoPending[key] = p;
+  return p;
+}
+function lazyPhotos(root) {
+  $$('img[data-photo]', root).forEach(img => {
+    const id = img.dataset.photo; img.removeAttribute('data-photo');
+    getPhotoFor(id).then(src => { if (src) img.src = src; });
+  });
+}
+
+/* ============================================================
+ *  INSIDE
+ * ============================================================ */
+function setInsideBadge(n) { $('#insideBadge').textContent = n; $('#insideCount').textContent = n; }
+/** Poll small counts every 20 s: badges + alert sound when something changes for this user */
+function refreshInsideBadge() {
+  if (!S.token) return;
+  api('getCounts', S.token).then(c => {
+    const prev = S.counts; S.counts = c;
+    setInsideBadge(c.inside + c.released);
+    $('#releasedCount').textContent = c.released + ' released';
+    $('#gateBadge').textContent = isSecurity() ? c.pending + c.approved : c.pending;
+    if (!prev) return;
+    const msgs = [];
+    if (isSecurity() && c.approved > prev.approved) msgs.push(['A visitor has been APPROVED – admit at the gate', 'success', 'gate']);
+    if (isSecurity() && c.released > prev.released) msgs.push(['A visitor has been RELEASED – do the check-out', 'info', 'inside']);
+    if (!isSecurity() && c.pending > prev.pending) msgs.push(['A visitor is waiting for your approval', 'warning', 'gate']);
+    if (S.user.role === 'Admin' && c.pending > prev.pending) msgs.push(['New visitor waiting for approval', 'warning', 'gate']);
+    if (msgs.length) { beep(); msgs.forEach(m => toast(m[0], m[1])); }
+    const changed = ['pending', 'approved', 'inside', 'released'].some(k => c[k] !== prev[k]);
+    if (changed) {
+      if (S.page === 'gate') loadGate(true);
+      if (S.page === 'inside') loadInside(true);
+      if (S.page === 'dashboard') loadDashboard(true);
+    }
+  }).catch(() => {});
+}
+let audioCtx = null;
+function beep() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    [0, 0.25].forEach(t => {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = 880; o.connect(g); g.connect(audioCtx.destination);
+      g.gain.setValueAtTime(0.25, audioCtx.currentTime + t); g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + t + 0.2);
+      o.start(audioCtx.currentTime + t); o.stop(audioCtx.currentTime + t + 0.21);
+    });
+  } catch (e) {}
+}
+
+/* ============================================================
+ *  APPROVALS (gate desk)
+ * ============================================================ */
+function loadGate(silent) {
+  if (!silent) loading(true);
+  api('getGate', S.token).then(g => { loading(false); S.gate = g; renderGate(); }).catch(e => { loading(false); if (!silent) toast(e.message, 'danger'); });
+}
+function gateCard(v, kind) {
+  const sec = isSecurity(), btns = [];
+  const B = (act, cls, icon, label) => '<button class="btn btn-sm ' + cls + '" data-act="' + act + '" data-id="' + esc(v.id) + '"><i class="bi ' + icon + '"></i> ' + label + '</button>';
+  if (kind === 'pending') {
+    if (canDecide(v)) { btns.push(B('approve', 'btn-success', 'bi-check-lg', 'Approve')); btns.push(B('reject', 'btn-outline-danger', 'bi-x-lg', 'Reject')); }
+    if (S.user.role === 'Guard' && S.config.guardPhoneApproval) btns.push(B('phone', 'btn-outline-success', 'bi-telephone', 'Approved on phone'));
+    if (sec) { btns.push(B('resend', 'btn-outline-secondary', 'bi-envelope', 'Remind')); btns.push(B('cancel', 'btn-outline-secondary', 'bi-slash-circle', 'Cancel')); }
+  } else if (kind === 'approved') {
+    if (sec) { btns.push(B('admit', 'btn-primary', 'bi-door-open', 'Admit &amp; Print Pass')); btns.push(B('cancel', 'btn-outline-secondary', 'bi-slash-circle', 'Cancel')); }
+  }
+  const info = kind === 'pending'
+    ? '<div class="small"><i class="bi bi-hourglass-split text-warning"></i> Waiting <span class="live-dur" data-in="' + v.at + '">' + liveDur(v.at) + '</span> for <b>' + esc(v.leadManager) + '</b></div>'
+    : kind === 'approved'
+      ? '<div class="small text-success"><i class="bi bi-check-circle"></i> ' + esc(v.decision || 'Approved') + ' by ' + esc(v.decisionBy) + ' · ' + fmtTime(v.decisionTime) + (sec ? '' : '<br><span class="text-muted">Security will admit the visitor</span>') + '</div>'
+      : '<div class="small">' + statusBadge(v.status) + ' ' + esc(v.decisionBy || '') + ' ' + (v.decisionNote ? '– ' + esc(v.decisionNote) : '') + '</div>';
+  return '<div class="col"><div class="card vis-card h-100 gate-' + kind + '"><div class="card-body d-flex gap-3">' +
+    '<img class="ph cursor" data-photo="' + esc(v.id) + '" data-view="' + esc(v.id) + '" alt="">' +
+    '<div class="flex-grow-1 min-w-0">' +
+      '<div class="d-flex justify-content-between gap-2"><span class="fw-bold text-truncate">' + esc(v.name) + '</span><span class="small text-primary fw-semibold text-nowrap">' + esc(v.id) + '</span></div>' +
+      '<div class="small text-muted text-truncate"><i class="bi bi-telephone"></i> ' + esc(v.phone) + (v.company ? ' · ' + esc(v.company) : '') + '</div>' +
+      '<div class="small text-truncate"><i class="bi bi-person-workspace"></i> ' + esc(v.leadManager) + ' · ' + esc(v.visitType) + (v.purpose ? ' · ' + esc(v.purpose) : '') + '</div>' +
+      info +
+      (btns.length ? '<div class="d-flex flex-wrap gap-2 mt-2">' + btns.join('') + '</div>' : '') +
+    '</div></div></div></div>';
+}
+function renderGate() {
+  const g = S.gate || { pending: [], approved: [], closed: [] };
+  $('#gateTitle').textContent = isSecurity() ? 'Approvals – gate desk' : 'Visitors waiting for you';
+  $('#gateSub').textContent = isSecurity() ? 'Visitors wait at the gate until the Person to Meet approves.' : 'Approve or reject visitors who came to meet you.';
+  const empty = t => '<div class="col-12"><div class="text-muted small ps-1">' + t + '</div></div>';
+  $('#cntPending').textContent = g.pending.length; $('#cntApproved').textContent = g.approved.length; $('#cntClosed').textContent = g.closed.length;
+  $('#gatePending').innerHTML = g.pending.length ? g.pending.map(v => gateCard(v, 'pending')).join('') : empty('Nobody waiting.');
+  $('#gateApproved').innerHTML = g.approved.length ? g.approved.map(v => gateCard(v, 'approved')).join('') : empty('None.');
+  $('#gateClosed').innerHTML = g.closed.length ? g.closed.map(v => gateCard(v, 'closed')).join('') : empty('None.');
+  lazyPhotos($('#page-gate'));
+}
+
+/** Small reason / note box → Promise<string> */
+function askNote(title, text, okLabel, okClass, placeholder) {
+  return new Promise(resolve => {
+    $('#noteTitle').textContent = title; $('#noteText').textContent = text;
+    $('#noteInput').value = ''; $('#noteInput').placeholder = placeholder || '';
+    const ok = $('#noteOk'); ok.textContent = okLabel; ok.className = 'btn ' + okClass;
+    const f = $('#noteForm');
+    f.onsubmit = e => { e.preventDefault(); const v = $('#noteInput').value.trim(); if (!v) return; f.onsubmit = null; modal('noteModal').hide(); resolve(v); };
+    modal('noteModal').show(); setTimeout(() => $('#noteInput').focus(), 300);
+  });
+}
+function afterAction(msg) {
+  toast(msg); refreshInsideBadge();
+  if (S.page === 'gate') loadGate(true);
+  if (S.page === 'inside') loadInside(true);
+  if (S.page === 'visitors') loadVisitors();
+  if (S.page === 'dashboard') loadDashboard(true);
+  const dm = $('#detailModal'); if (dm.classList.contains('show')) modal('detailModal').hide();
+}
+function findLocal(id) { const g = S.gate || {}; return [].concat(g.pending || [], g.approved || [], g.closed || [], S.inside, S.visitors).find(v => v.id === id); }
+function doAct(act, id, btn) {
+  const fail = e => { if (btn) btn.disabled = false; toast(e.message, 'danger'); };
+  const v = findLocal(id) || { id: id, name: id, leadManager: '' };
+  if (btn) btn.disabled = true;
+  if (act === 'approve') api('decideVisitor', S.token, id, 'approve', '').then(r => afterAction(r.name + ' approved – security can admit now')).catch(fail);
+  else if (act === 'reject') askNote('Reject ' + v.name, 'Security will tell the visitor they cannot enter.', 'Reject', 'btn-danger', 'Reason')
+    .then(n => api('decideVisitor', S.token, id, 'reject', n)).then(r => afterAction(r.name + ' rejected')).catch(fail);
+  else if (act === 'phone') askNote('Approved on phone', 'Record approval given by ' + v.leadManager + ' on the phone.', 'Approve', 'btn-success', 'Who approved and how (e.g. "Rahul, phone call")')
+    .then(n => api('decideVisitor', S.token, id, 'approve', 'Phone: ' + n)).then(r => afterAction(r.name + ' approved (phone)')).catch(fail);
+  else if (act === 'cancel') askNote('Cancel ' + v.name, 'Use this if the visitor left or the request is withdrawn.', 'Cancel visit', 'btn-secondary', 'Reason')
+    .then(n => api('cancelVisitor', S.token, id, n)).then(() => afterAction(id + ' cancelled')).catch(fail);
+  else if (act === 'resend') api('resendApproval', S.token, id).then(() => { if (btn) btn.disabled = false; toast('Email sent to ' + v.leadManager); }).catch(fail);
+  else if (act === 'admit') api('admitVisitor', S.token, id).then(nv => { afterAction(nv.name + ' admitted'); showPass(nv); }).catch(fail);
+  else if (act === 'release') {
+    if (!confirm('Release ' + v.name + '? Security will then check them out.')) { if (btn) btn.disabled = false; return; }
+    api('releaseVisitor', S.token, id).then(r => afterAction(r.name + ' released – security will check out')).catch(fail);
+  }
+}
+
+function showWaiting(v) {
+  const pre = v.status === 'Approved';
+  $('#waitBody').innerHTML =
+    '<div class="display-5 ' + (pre ? 'text-success' : 'text-warning') + '"><i class="bi ' + (pre ? 'bi-check-circle' : 'bi-hourglass-split') + '"></i></div>' +
+    '<h5 class="mt-2">' + (pre ? 'Pre-approved' : 'Waiting for approval') + '</h5>' +
+    '<div class="fw-bold fs-5 text-primary">' + esc(v.id) + '</div>' +
+    '<p class="mb-1"><b>' + esc(v.name) + '</b> → ' + esc(v.leadManager) + '</p>' +
+    (pre ? '<p class="small text-muted mb-0">Security will admit the visitor and print the gate pass when they arrive.</p>'
+         : '<p class="small text-muted mb-0">Ask the visitor to <b>wait at the gate</b>. ' + esc(v.leadManager) + ' has been notified. You will hear an alert when they approve – then tap <b>Admit &amp; Print Pass</b> in Approvals.</p>');
+  modal('waitModal').show();
+}
+
+
+function loadInside(silent) {
+  if (!silent) loading(true, 'Loading…');
+  api('getInside', S.token).then(l => { loading(false); S.inside = l; setInsideBadge(l.length); renderInside(); })
+    .catch(e => { loading(false); if (!silent) toast(e.message, 'danger'); });
+}
+function renderInside() {
+  const q = $('#insideSearch').value.trim().toLowerCase();
+  const over = S.config.overstayHours * 3600000;
+  const list = S.inside.filter(v => !q || [v.id, v.name, v.phone, v.company, v.vehicleNo].join(' ').toLowerCase().indexOf(q) >= 0)
+    .sort((a, b) => (b.status === 'Released') - (a.status === 'Released') || a.inTime - b.inTime);   // released first
+  const needRelease = S.config.releaseRequired;
+  $('#insideGrid').innerHTML = list.length ? list.map(v => {
+    const os = Date.now() - v.inTime > over, rel = v.status === 'Released';
+    const B = (act, cls, icon, label) => '<button class="btn btn-sm ' + cls + '" data-act="' + act + '" data-id="' + esc(v.id) + '"><i class="bi ' + icon + '"></i> ' + label + '</button>';
+    const btns = [];
+    if (rel && isSecurity()) btns.push('<button class="btn btn-sm btn-danger" data-out="' + esc(v.id) + '"><i class="bi bi-box-arrow-right"></i> Check-out</button>');
+    if (!rel) {
+      if (canDecide(v) && needRelease) btns.push(B('release', 'btn-primary', 'bi-unlock', 'Release visitor'));
+      if (isSecurity()) {
+        if (!needRelease) btns.push('<button class="btn btn-sm btn-danger" data-out="' + esc(v.id) + '"><i class="bi bi-box-arrow-right"></i> Check-out</button>');
+        else if (S.user.role === 'Admin') btns.push('<button class="btn btn-sm btn-outline-danger" data-out="' + esc(v.id) + '" title="Admin override"><i class="bi bi-box-arrow-right"></i> Force check-out</button>');
+        else btns.push(B('resend', 'btn-outline-secondary', 'bi-envelope', 'Remind host'));
+      }
+    }
+    btns.push('<button class="btn btn-sm btn-outline-secondary" data-view="' + esc(v.id) + '"><i class="bi bi-eye"></i></button>');
+    const state = rel
+      ? '<div class="small text-info-emphasis fw-semibold"><i class="bi bi-unlock"></i> Released by ' + esc(v.relBy) + ' · ' + fmtTime(v.relTime) + ' – ready for check-out</div>'
+      : (needRelease ? '<div class="small text-muted"><i class="bi bi-hourglass"></i> Waiting for release by ' + esc(v.leadManager) + '</div>' : '');
+    return '<div class="col"><div class="card vis-card h-100' + (rel ? ' released' : os ? ' overstay' : '') + '"><div class="card-body d-flex gap-3">' +
+      '<img class="ph cursor" data-photo="' + esc(v.id) + '" data-view="' + esc(v.id) + '" alt="">' +
+      '<div class="flex-grow-1 min-w-0">' +
+        '<div class="d-flex justify-content-between gap-2"><span class="fw-bold text-truncate">' + esc(v.name) + '</span><span class="small text-primary fw-semibold text-nowrap">' + esc(v.id) + '</span></div>' +
+        '<div class="small text-muted text-truncate"><i class="bi bi-telephone"></i> ' + esc(v.phone) + (v.company ? ' · ' + esc(v.company) : '') + '</div>' +
+        '<div class="small text-truncate"><i class="bi bi-person-workspace"></i> ' + esc(v.leadManager) + ' · ' + esc(v.visitType) + '</div>' +
+        '<div class="small mt-1"><i class="bi bi-box-arrow-in-right"></i> ' + fmtTime(v.inTime) + ' &nbsp; <i class="bi bi-stopwatch"></i> <span class="live-dur" data-in="' + v.inTime + '">' + liveDur(v.inTime) + '</span>' +
+          (os && !rel ? ' <span class="badge bg-danger">Overstay</span>' : '') + '</div>' +
+        state +
+        '<div class="d-flex flex-wrap gap-2 mt-2">' + btns.join('') +
+          (hasGeo(v.lat, v.lng) ? '<a class="btn btn-sm btn-outline-secondary" target="_blank" href="' + mapUrl(v.lat, v.lng) + '"><i class="bi bi-geo-alt"></i></a>' : '') +
+        '</div></div></div></div></div>';
+  }).join('') : '<div class="col-12"><div class="card"><div class="card-body text-center text-muted py-5"><i class="bi bi-emoji-smile fs-1"></i><div>No visitors on premises right now</div></div></div></div>';
+  lazyPhotos($('#insideGrid'));
+}
+
+/* ============================================================
+ *  CHECK-OUT (with exit photo + GPS)
+ * ============================================================ */
+const CO = { v: null, stream: null, facing: 'environment', raw: null, rawTime: null, photo: null, geo: null, busy: false };
+
+/** Draw a photo with a dark strip showing title, date/time and GPS (used for the exit photo) */
+function stampPhoto(raw, when, geo, title) {
+  const c = document.createElement('canvas');
+  c.width = raw.width; c.height = raw.height;
+  const ctx = c.getContext('2d'); ctx.drawImage(raw, 0, 0);
+  const W = c.width, H = c.height, fs = Math.max(13, Math.round(W / 38));
+  let hh = when.getHours(); const ap = hh >= 12 ? 'PM' : 'AM'; hh = hh % 12 || 12;
+  const lines = [
+    (S.config.companyName || '') + '  •  ' + title,
+    '📅 ' + pad(when.getDate()) + ' ' + MON[when.getMonth()] + ' ' + when.getFullYear() + '  🕒 ' + pad(hh) + ':' + pad(when.getMinutes()) + ':' + pad(when.getSeconds()) + ' ' + ap,
+    geo ? '📍 Lat ' + geo.lat.toFixed(6) + ', Long ' + geo.lng.toFixed(6) + '  (±' + Math.round(geo.accuracy) + ' m)' : '📍 Location not available'
+  ];
+  const lh = fs * 1.35, boxH = lh * lines.length + fs * .8;
+  ctx.fillStyle = 'rgba(0,0,0,.55)'; ctx.fillRect(0, H - boxH, W, boxH);
+  ctx.fillStyle = '#fff'; ctx.textBaseline = 'top';
+  lines.forEach((t, i) => { ctx.font = (i === 0 ? 'bold ' : '') + fs + 'px Arial, sans-serif'; ctx.fillText(t, fs * .6, H - boxH + fs * .4 + i * lh); });
+  return c.toDataURL('image/jpeg', 0.78);
+}
+function toCanvas(source, w, h) {
+  const MAX = 960, sc = Math.min(1, MAX / Math.max(w, h));
+  const c = document.createElement('canvas'); c.width = Math.round(w * sc); c.height = Math.round(h * sc);
+  c.getContext('2d').drawImage(source, 0, 0, c.width, c.height);
+  return c;
+}
+
+/** Open the check-out screen for a visitor ID */
+function checkOut(id) {
+  id = String(id || '').trim().toUpperCase();
+  if (!id) return;
+  const local = S.inside.concat(S.visitors).find(v => String(v.id).toUpperCase() === id);
+  if (local) { openCheckout(local); return; }
+  loading(true);
+  api('getVisitor', S.token, id).then(v => { loading(false); openCheckout(v); }).catch(e => { loading(false); toast(e.message, 'danger'); });
+}
+
+function openCheckout(v) {
+  if (!isSecurity()) { toast('Check-out is done by security at the gate', 'warning'); return; }
+  if (!onPremises(v)) { toast(v.id + ' is ' + v.status + ' – cannot check out', 'warning'); return; }
+  if (v.status === 'Inside' && S.config.releaseRequired) {
+    if (S.user.role !== 'Admin') { toast(v.name + ' is not released yet by ' + v.leadManager + '. Tap "Remind host" or call them.', 'warning'); return; }
+    if (!confirm(v.name + ' has NOT been released by ' + v.leadManager + '.\nCheck out anyway (admin override)?')) return;
+  }
+  coStop();
+  Object.assign(CO, { v: v, raw: null, rawTime: null, photo: null, geo: null, busy: false });
+  $('#coId').textContent = v.id;
+  $('#coName').textContent = v.name;
+  $('#coMeta').textContent = [v.phone, v.leadManager, v.visitType].filter(Boolean).join(' · ');
+  $('#coIn').textContent = fmtDT(v.inTime);
+  $('#coDur').dataset.in = v.inTime; $('#coDur').textContent = liveDur(v.inTime);
+  const ip = $('#coInPhoto'); ip.removeAttribute('src');
+  if (v.photoId) getPhotoFor(v.id).then(src => { if (src && CO.v && CO.v.id === v.id) ip.src = src; });
+  $('#coPreview').classList.add('d-none'); $('#coPreview').removeAttribute('src');
+  $('#coPlaceholder').classList.remove('d-none');
+  $('#btnCoCam').classList.remove('d-none'); $('#btnCoRetake').classList.add('d-none');
+  coCamStatus(IS_TOUCH ? 'Tap Take Photo' : 'Camera off', 'secondary');
+  $$('.req-out-photo').forEach(e => e.classList.toggle('d-none', !S.config.requireOutPhoto));
+  btnBusy($('#btnCoConfirm'), false);
+
+  const show = () => { modal('coModal').show(); coLocate(); if (!IS_TOUCH) coStart(); };
+  const dm = $('#detailModal');
+  if (dm.classList.contains('show')) { dm.addEventListener('hidden.bs.modal', show, { once: true }); modal('detailModal').hide(); }
+  else show();
+}
+
+function coCamStatus(t, c) { const b = $('#coCamStatus'); b.textContent = t; b.className = 'badge bg-' + c; }
+async function coStart() {
+  coStop();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { coCamStatus('Use Take Photo / Upload', 'danger'); return; }
+  coCamStatus('Starting…', 'warning');
+  try {
+    CO.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: CO.facing, width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
+    const v = $('#coVideo'); v.srcObject = CO.stream; await v.play().catch(() => {});
+    v.classList.remove('d-none'); $('#coPreview').classList.add('d-none'); $('#coPlaceholder').classList.add('d-none');
+    $('#btnCoCam').classList.add('d-none'); $('#btnCoCapture').classList.remove('d-none'); $('#btnCoSwitch').classList.remove('d-none'); $('#btnCoRetake').classList.add('d-none');
+    coCamStatus('Live', 'success');
+  } catch (e) {
+    coCamStatus('Camera blocked – use ' + (IS_TOUCH ? 'Take Photo' : 'Upload'), 'danger');
+    $('#btnCoCam').classList.remove('d-none');
+  }
+}
+function coStop() {
+  if (CO.stream) { CO.stream.getTracks().forEach(t => t.stop()); CO.stream = null; }
+  const v = $('#coVideo'); if (v) { v.srcObject = null; v.classList.add('d-none'); }
+  $('#btnCoCapture') && $('#btnCoCapture').classList.add('d-none');
+  $('#btnCoSwitch') && $('#btnCoSwitch').classList.add('d-none');
+}
+function coSetRaw(canvas) {
+  CO.raw = canvas; CO.rawTime = new Date();
+  coRender();
+  $('#coPreview').classList.remove('d-none'); $('#coPlaceholder').classList.add('d-none');
+  $('#btnCoCam').classList.add('d-none'); $('#btnCoRetake').classList.remove('d-none');
+  coCamStatus('Captured', 'primary');
+}
+function coRender() {
+  if (!CO.raw) return;
+  CO.photo = stampPhoto(CO.raw, CO.rawTime, CO.geo, 'VISITOR CHECK-OUT  •  ' + (CO.v ? CO.v.id : ''));
+  $('#coPreview').src = CO.photo;
+}
+function coCapture() {
+  const v = $('#coVideo');
+  if (!v.videoWidth) { toast('Camera not ready yet', 'warning'); return; }
+  coSetRaw(toCanvas(v, v.videoWidth, v.videoHeight)); coStop();
+}
+function coFile(e) {
+  const f = e.target.files && e.target.files[0]; if (!f) return;
+  coStop();
+  const img = new Image();
+  img.onload = () => { coSetRaw(toCanvas(img, img.naturalWidth, img.naturalHeight)); URL.revokeObjectURL(img.src); };
+  img.onerror = () => toast('Could not read that image', 'danger');
+  img.src = URL.createObjectURL(f); e.target.value = '';
+}
+function coLocate() {
+  const el = $('#coGeo');
+  if (!navigator.geolocation) { el.textContent = 'Location not supported'; return; }
+  el.textContent = 'Getting location…';
+  navigator.geolocation.getCurrentPosition(p => {
+    CO.geo = { lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy };
+    el.innerHTML = '<span class="text-success">' + CO.geo.lat.toFixed(6) + ', ' + CO.geo.lng.toFixed(6) + '</span> (±' + Math.round(CO.geo.accuracy) + ' m)';
+    coRender();
+  }, err => { el.innerHTML = '<span class="text-danger">' + (err.code === 1 ? 'Location permission denied' : 'Location unavailable') + '</span>'; },
+  { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 });
+}
+
+function confirmCheckout() {
+  if (CO.busy || !CO.v) return;
+  if (S.config.requireOutPhoto && !CO.photo) { toast('Please take the exit photo first', 'warning'); return; }
+  CO.busy = true;
+  const btn = $('#btnCoConfirm'); btnBusy(btn, true);
+  const d = { photo: CO.photo || '' };
+  if (CO.geo) { d.lat = CO.geo.lat; d.lng = CO.geo.lng; d.accuracy = Math.round(CO.geo.accuracy); }
+  const id = CO.v.id;
+  api('checkOutVisitor', S.token, id, d).then(r => {
+    CO.busy = false; btnBusy(btn, false);
+    if (CO.photo) S.photoCache[id + ':out'] = CO.photo;
+    toast(r.id + ' – ' + r.name + ' checked out (' + fmtMin(r.duration) + ')');
+    modal('coModal').hide();
+    S.inside = S.inside.filter(v => v.id !== r.id); setInsideBadge(S.inside.length);
+    if (S.page === 'inside') renderInside();
+    if (S.page === 'visitors') loadVisitors();
+    if (S.page === 'dashboard') loadDashboard(true);
+  }).catch(e => { CO.busy = false; btnBusy(btn, false); toast(e.message, 'danger'); });
+}
+
+/* ============================================================
+ *  VISITORS LOG
+ * ============================================================ */
+function setRange(r, reload) {
+  const d = new Date();
+  if (r === 'today') { $('#flFrom').value = $('#flTo').value = isoDay(d); }
+  else if (r === '7') { $('#flFrom').value = isoDay(new Date(d.getTime() - 6 * 86400000)); $('#flTo').value = isoDay(d); }
+  else if (r === 'month') { $('#flFrom').value = isoDay(new Date(d.getFullYear(), d.getMonth(), 1)); $('#flTo').value = isoDay(d); }
+  else { $('#flFrom').value = ''; $('#flTo').value = ''; }
+  if (reload !== false) loadVisitors();
+}
+function currentFilters() {
+  return { from: $('#flFrom').value, to: $('#flTo').value, status: $('#flStatus').value, leadManager: $('#flLM').value, visitType: $('#flType').value, category: $('#flCat').value };
+}
+function loadVisitors() {
+  loading(true, 'Loading visitors…');
+  api('getVisitors', S.token, currentFilters()).then(r => {
+    loading(false); S.visitors = r.rows; S.visPage = 1; applySearch();
+    if (r.total > r.rows.length) toast('Showing latest ' + r.rows.length + ' of ' + r.total + '. Narrow the date range to see more.', 'info');
+  }).catch(e => { loading(false); toast(e.message, 'danger'); });
+}
+function applySearch() {
+  const q = $('#flSearch').value.trim().toLowerCase();
+  S.filtered = !q ? S.visitors.slice() : S.visitors.filter(v => [v.id, v.name, v.phone, v.company, v.vehicleNo, v.purpose, v.email, v.leadManager].join(' ').toLowerCase().indexOf(q) >= 0);
+  renderVisitors();
+}
+function renderVisitors() {
+  const total = S.filtered.length, pages = Math.max(1, Math.ceil(total / S.PAGE));
+  S.visPage = Math.min(Math.max(1, S.visPage), pages);
+  const start = (S.visPage - 1) * S.PAGE, rows = S.filtered.slice(start, start + S.PAGE);
+  $('#visCount').textContent = total;
+  $('#visPageInfo').textContent = total ? (start + 1) + '–' + (start + rows.length) + ' of ' + total : 'No records';
+  $('#visPrev').disabled = S.visPage <= 1; $('#visNext').disabled = S.visPage >= pages;
+  $('#visTable').innerHTML = '<thead class="table-light"><tr><th></th><th>ID</th><th>Name</th><th>Phone</th><th>Company</th><th>Visit type</th><th>Person to Meet</th><th>Category</th><th>Status</th><th>In</th><th>Out</th><th>Duration</th><th>GPS</th><th></th></tr></thead><tbody>' +
+    (rows.length ? rows.map(v => '<tr>' +
+      '<td><img class="thumb cursor" data-photo="' + esc(v.id) + '" data-view="' + esc(v.id) + '" alt=""></td>' +
+      '<td class="fw-semibold text-primary cursor" data-view="' + esc(v.id) + '">' + esc(v.id) + '</td><td>' + esc(v.name) + '</td><td>' + esc(v.phone) + '</td><td>' + esc(v.company) + '</td>' +
+      '<td>' + esc(v.visitType) + '</td><td>' + esc(v.leadManager) + '</td><td>' + catBadge(v.category) + '</td><td>' + statusBadge(v.status) + '</td>' +
+      '<td class="text-nowrap">' + fmtDT(v.inTime) + '</td><td class="text-nowrap">' + fmtDT(v.outTime) + '</td>' +
+      '<td>' + (onPremises(v) ? '<span class="live-dur text-success" data-in="' + v.inTime + '">' + liveDur(v.inTime) + '</span>' : fmtMin(v.duration)) + '</td>' +
+      '<td>' + (hasGeo(v.lat, v.lng) ? '<a target="_blank" href="' + mapUrl(v.lat, v.lng) + '" title="' + esc(v.location || '') + '"><i class="bi bi-geo-alt-fill text-danger"></i></a>' : '—') + '</td>' +
+      '<td class="text-nowrap"><button class="btn btn-sm btn-outline-secondary py-0" data-view="' + esc(v.id) + '"><i class="bi bi-eye"></i></button>' +
+      (v.status === 'Released' && isSecurity() ? ' <button class="btn btn-sm btn-danger py-0" data-out="' + esc(v.id) + '"><i class="bi bi-box-arrow-right"></i></button>' : '') + '</td></tr>').join('')
+      : '<tr><td colspan="14" class="text-center text-muted py-4">No visitors match your filters</td></tr>') + '</tbody>';
+  $('#visCards').innerHTML = rows.length ? rows.map(v =>
+    '<div class="list-group-item d-flex gap-2 align-items-start">' +
+      '<img class="ph-sm cursor" data-photo="' + esc(v.id) + '" data-view="' + esc(v.id) + '" alt="">' +
+      '<div class="flex-grow-1 min-w-0" data-view="' + esc(v.id) + '">' +
+        '<div class="d-flex justify-content-between"><span class="fw-semibold text-truncate">' + esc(v.name) + '</span>' + statusBadge(v.status) + '</div>' +
+        '<div class="small text-muted">' + esc(v.id) + ' · ' + esc(v.phone) + '</div>' +
+        '<div class="small text-truncate">' + esc(v.leadManager) + ' · ' + esc(v.visitType) + '</div>' +
+        '<div class="small">' + fmtDT(v.inTime || v.at) + ' · ' + (onPremises(v) ? '<span class="live-dur text-success" data-in="' + v.inTime + '">' + liveDur(v.inTime) + '</span>' : fmtMin(v.duration)) + '</div>' +
+      '</div>' +
+      (v.status === 'Released' && isSecurity() ? '<button class="btn btn-sm btn-danger" data-out="' + esc(v.id) + '"><i class="bi bi-box-arrow-right"></i></button>' : '') +
+    '</div>').join('') : '<div class="list-group-item text-center text-muted py-4">No visitors match your filters</div>';
+  lazyPhotos(window.innerWidth < 768 ? $('#visCards') : $('#visTable'));
+}
+
+const CSV_COLS = [['id', 'Visitor ID'], ['name', 'Name'], ['phone', 'Phone'], ['email', 'Email'], ['company', 'Company'], ['address', 'Address'], ['visitType', 'Visit Type'], ['purpose', 'Purpose'],
+  ['leadManager', 'Person to Meet'], ['persons', 'Persons'], ['idType', 'ID Type'], ['idNo', 'ID No'], ['vehicleNo', 'Vehicle No'], ['category', 'Category'], ['status', 'Status'],
+  ['inTime', 'Check-In'], ['outTime', 'Check-Out'], ['duration', 'Duration (min)'], ['lat', 'Latitude'], ['lng', 'Longitude'], ['accuracy', 'Accuracy (m)'], ['location', 'Location'],
+  ['outLat', 'Out Latitude'], ['outLng', 'Out Longitude'], ['outAccuracy', 'Out Accuracy (m)'], ['inBy', 'Checked-In By'], ['outBy', 'Checked-Out By'], ['remarks', 'Remarks']];
+function csvCell(x) { x = x === null || x === undefined ? '' : String(x); return /[",\n]/.test(x) ? '"' + x.replace(/"/g, '""') + '"' : x; }
+function downloadCsv(name, header, rows) {
+  const csv = '﻿' + [header].concat(rows).map(r => r.map(csvCell).join(',')).join('\r\n');
+  if (window.AndroidApp && window.AndroidApp.saveFile) {               // Android app: save to the phone's Downloads
+    const ok = window.AndroidApp.saveFile(name.replace(/[^\w.-]+/g, '_') + '.csv', 'text/csv', csv);
+    toast(ok ? 'Saved to Downloads: ' + name + '.csv' : 'Could not save the file', ok ? 'success' : 'danger');
+    return;
+  }
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name + '.csv';
+  document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+function exportCsv() {
+  if (!S.filtered.length) { toast('Nothing to export', 'warning'); return; }
+  downloadCsv('visitors_' + isoDay(new Date()), CSV_COLS.map(c => c[1]),
+    S.filtered.map(v => CSV_COLS.map(c => (c[0] === 'inTime' || c[0] === 'outTime') ? (v[c[0]] ? fmtDT(v[c[0]]) : '') : v[c[0]])));
+}
+function exportSheet(btn) {
+  btn.disabled = true; toast('Creating Google Sheet…', 'info');
+  const f = currentFilters(); f.q = $('#flSearch').value.trim();
+  api('exportVisitorsToSheet', S.token, f).then(r => { btn.disabled = false; openLink(r.url, 'Sheet created with ' + r.rows + ' rows'); })
+    .catch(e => { btn.disabled = false; toast(e.message, 'danger'); });
+}
+function openLink(url, msg) {
+  const w = window.open(url, '_blank');
+  if (!w) {
+    $('#detailTitle').textContent = 'Export ready';
+    $('#detailBody').innerHTML = '<p>' + esc(msg) + '.</p><a class="btn btn-success" target="_blank" href="' + esc(url) + '"><i class="bi bi-box-arrow-up-right"></i> Open Google Sheet</a>';
+    $('#detailFooter').innerHTML = '';
+    modal('detailModal').show();
+  } else toast(msg);
+}
+
+/* ============================================================
+ *  VISITOR DETAIL
+ * ============================================================ */
+function timeline(v) {
+  const steps = [
+    ['bi-person-plus', 'Registered at gate', v.regTime, v.inBy && !v.regTime ? '' : ''],
+    [v.status === 'Rejected' ? 'bi-x-circle text-danger' : 'bi-check-circle text-success', v.decision || (v.status === 'Pending Approval' ? 'Waiting for approval…' : ''), v.decisionTime, [v.decisionBy, v.decisionNote].filter(Boolean).join(' – ')],
+    ['bi-door-open text-primary', v.inTime ? 'Entered (pass issued)' : '', v.inTime, v.inBy],
+    ['bi-unlock text-info', v.relTime ? 'Released' : (v.status === 'Inside' && S.config.releaseRequired ? 'Waiting for release by ' + v.leadManager + '…' : ''), v.relTime, v.relBy],
+    ['bi-box-arrow-right text-danger', v.outTime ? 'Checked out' : '', v.outTime, v.outBy]
+  ].filter(s => s[1]);
+  if (v.status === 'Cancelled') steps.push(['bi-slash-circle', 'Cancelled', '', v.decisionNote]);
+  return '<div class="mt-3"><div class="small fw-semibold mb-1">Visit timeline</div><ul class="timeline">' +
+    steps.map(s => '<li><i class="bi ' + s[0] + '"></i> <b>' + esc(s[1]) + '</b>' + (s[2] ? ' · ' + fmtDT(s[2]) : '') + (s[3] ? ' <span class="text-muted">(' + esc(s[3]) + ')</span>' : '') + '</li>').join('') +
+    '</ul></div>';
+}
+
+function viewVisitor(id) {
+  loading(true);
+  api('getVisitor', S.token, id).then(v => {
+    loading(false);
+    $('#detailTitle').innerHTML = esc(v.id) + ' – ' + esc(v.name) + ' ' + statusBadge(v.status) + ' ' + catBadge(v.category);
+    const F = (l, x) => '<div class="col-6 col-md-4"><div class="small text-muted">' + l + '</div><div class="fw-semibold">' + (x === '' || x === null || x === undefined ? '—' : esc(x)) + '</div></div>';
+    const geoIn = hasGeo(v.lat, v.lng), geoOut = hasGeo(v.outLat, v.outLng);
+    $('#detailBody').innerHTML =
+      '<div class="row g-3">' +
+        '<div class="col-md-4"><div class="row g-2 text-center">' +
+          '<div class="' + (v.outPhotoId ? 'col-6 col-md-12' : 'col-12') + '"><img id="dtPhoto" class="img-fluid rounded border dt-ph" alt=""><div class="small text-muted">Check-in photo</div></div>' +
+          (v.outPhotoId ? '<div class="col-6 col-md-12"><img id="dtPhotoOut" class="img-fluid rounded border dt-ph" alt=""><div class="small text-muted">Check-out photo</div></div>' : '') +
+        '</div></div>' +
+        '<div class="col-md-8"><div class="row g-2">' +
+          F('Phone', v.phone) + F('Email', v.email) + F('Company', v.company) + F('Address', v.address) + F('Visit type', v.visitType) + F('Purpose', v.purpose) +
+          F('Person to Meet', v.leadManager) + F('Persons', v.persons) + F('ID proof', [v.idType, v.idNo].filter(Boolean).join(' – ')) + F('Vehicle', v.vehicleNo) +
+          F('Entered', v.inTime ? fmtDT(v.inTime) : '') + F('Check-out', v.outTime ? fmtDT(v.outTime) : '') + F('Duration', onPremises(v) ? liveDur(v.inTime) + ' (live)' : fmtMin(v.duration)) +
+          F('Remarks', v.remarks) +
+        '</div>' + timeline(v) + '</div>' +
+        '<div class="col-12"><div class="card bg-light"><div class="card-body py-2">' +
+          '<div class="row small">' +
+            '<div class="col-md-6"><b><i class="bi bi-geo-alt-fill text-success"></i> Check-in location</b><br>' + (geoIn ? Number(v.lat).toFixed(6) + ', ' + Number(v.lng).toFixed(6) + (v.accuracy !== '' ? ' (±' + esc(v.accuracy) + ' m)' : '') + ' · <a target="_blank" href="' + mapUrl(v.lat, v.lng) + '">map</a><br><span class="text-muted">' + esc(v.location) + '</span>' : '—') + '</div>' +
+            '<div class="col-md-6"><b><i class="bi bi-geo-alt-fill text-danger"></i> Check-out location</b><br>' + (geoOut ? Number(v.outLat).toFixed(6) + ', ' + Number(v.outLng).toFixed(6) + ' · <a target="_blank" href="' + mapUrl(v.outLat, v.outLng) + '">map</a>' : '—') + '</div>' +
+          '</div>' +
+          (geoIn ? '<iframe class="map-embed mt-2" loading="lazy" src="https://maps.google.com/maps?q=' + v.lat + ',' + v.lng + '&z=16&output=embed"></iframe>' : '') +
+        '</div></div></div>' +
+        (v.history && v.history.length > 1 ? '<div class="col-12"><h6 class="mb-1">Visit history (' + v.history.length + ')</h6><div class="table-responsive"><table class="table table-sm mb-0"><thead><tr><th>ID</th><th>In</th><th>Out</th><th>Person to Meet</th><th>Type</th><th>Status</th></tr></thead><tbody>' +
+          v.history.map(h => '<tr><td>' + esc(h.id) + '</td><td>' + fmtDT(h.inTime || h.at) + '</td><td>' + fmtDT(h.outTime) + '</td><td>' + esc(h.leadManager) + '</td><td>' + esc(h.visitType) + '</td><td>' + statusBadge(h.status) + '</td></tr>').join('') +
+          '</tbody></table></div></div>' : '') +
+      '</div>';
+    const A = (act, cls, label) => '<button class="btn ' + cls + '" data-act="' + act + '" data-id="' + esc(v.id) + '">' + label + '</button>';
+    $('#detailFooter').innerHTML = (v.inTime ? '<button class="btn btn-outline-primary" id="dtPass"><i class="bi bi-printer"></i> Gate pass</button>' : '') +
+      (v.status === 'Pending Approval' && canDecide(v) ? A('approve', 'btn-success', '<i class="bi bi-check-lg"></i> Approve') + A('reject', 'btn-outline-danger', 'Reject') : '') +
+      (v.status === 'Approved' && isSecurity() ? A('admit', 'btn-primary', '<i class="bi bi-door-open"></i> Admit &amp; Print Pass') : '') +
+      (v.status === 'Inside' && canDecide(v) && S.config.releaseRequired ? A('release', 'btn-primary', '<i class="bi bi-unlock"></i> Release visitor') : '') +
+      (isSecurity() && (v.status === 'Released' || (v.status === 'Inside' && (!S.config.releaseRequired || S.user.role === 'Admin'))) ? '<button class="btn btn-danger" id="dtOut"><i class="bi bi-box-arrow-right"></i> Check-out</button>' : '') +
+      (S.user.role === 'Admin' ? '<button class="btn btn-outline-danger me-auto order-first" id="dtDel"><i class="bi bi-trash"></i> Delete</button>' : '') +
+      '<button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>';
+    if ($('#dtDel')) $('#dtDel').onclick = () => askDelete(v.id);
+    if ($('#dtPass')) $('#dtPass').onclick = () => { $('#detailModal').addEventListener('hidden.bs.modal', () => showPass(v), { once: true }); modal('detailModal').hide(); };
+    if ($('#dtOut')) $('#dtOut').onclick = () => openCheckout(v);
+    if (v.photoId) getPhotoFor(v.id).then(src => { const i = $('#dtPhoto'); if (i && src) i.src = src; });
+    if (v.outPhotoId) getPhotoFor(v.id, 'out').then(src => { const i = $('#dtPhotoOut'); if (i && src) i.src = src; });
+    modal('detailModal').show();
+  }).catch(e => { loading(false); toast(e.message, 'danger'); });
+}
+
+/* ============================================================
+ *  REPORTS
+ * ============================================================ */
+function runReport() {
+  const t = $('#rpType').value;
+  loading(true, 'Building report…');
+  api('getReport', S.token, t, $('#rpFrom').value, $('#rpTo').value).then(r => {
+    loading(false); S.report = r;
+    $('#rpTitle').textContent = r.title + (r.from || r.to ? ' (' + (r.from || '…') + ' to ' + (r.to || '…') + ')' : '');
+    $('#rpTable').innerHTML = '<thead class="table-light"><tr>' + r.columns.map(c => '<th>' + esc(c) + '</th>').join('') + '</tr></thead><tbody>' +
+      (r.rows.length ? r.rows.map(row => '<tr>' + row.map((c, i) => '<td' + (i ? ' class="text-end"' : '') + '>' + esc(c) + '</td>').join('') + '</tr>').join('') : '<tr><td colspan="' + r.columns.length + '" class="text-center text-muted py-3">No data</td></tr>') +
+      '</tbody>' + (r.totals ? '<tfoot class="fw-bold"><tr>' + r.totals.map((c, i) => '<td' + (i ? ' class="text-end"' : '') + '>' + esc(c) + '</td>').join('') + '</tr></tfoot>' : '');
+    const rows = (t === 'daily' || t === 'monthly') ? r.rows.slice().reverse() : r.rows;
+    const ctype = (t === 'category' || t === 'status') ? 'doughnut' : (t === 'daily' || t === 'monthly') ? 'line' : 'bar';
+    chart('chReport', ctype, rows.map(x => x[0]), rows.map(x => x[1]), { fill: ctype === 'line', horizontal: ctype === 'bar' });
+  }).catch(e => { loading(false); toast(e.message, 'danger'); });
+}
+function reportCsv() {
+  const r = S.report; if (!r || !r.rows.length) { toast('Run a report first', 'warning'); return; }
+  downloadCsv(r.title.replace(/\W+/g, '_') + '_' + isoDay(new Date()), r.columns, r.rows.concat(r.totals ? [r.totals] : []));
+}
+function reportSheet(btn) {
+  btn.disabled = true; toast('Creating Google Sheet…', 'info');
+  api('exportReportToSheet', S.token, $('#rpType').value, $('#rpFrom').value, $('#rpTo').value)
+    .then(r => { btn.disabled = false; openLink(r.url, 'Report sheet created'); })
+    .catch(e => { btn.disabled = false; toast(e.message, 'danger'); });
+}
+
+/* ============================================================
+ *  ADMIN
+ * ============================================================ */
+function loadAdmin() {
+  loading(true);
+  api('getAdminData', S.token).then(a => { loading(false); S.admin = a; renderAdmin(); }).catch(e => { loading(false); toast(e.message, 'danger'); });
+}
+function renderAdmin() {
+  const a = S.admin;
+  $('#usersTable').innerHTML = '<thead class="table-light"><tr><th>Username</th><th>Name</th><th>Role</th><th>Employee</th><th>Status</th><th></th></tr></thead><tbody>' +
+    a.users.map((u, i) => '<tr><td class="fw-semibold">' + esc(u.username) + '</td><td>' + esc(u.name) + '</td><td><span class="badge bg-' + (u.role === 'Admin' ? 'danger' : u.role === 'Guard' ? 'primary' : 'secondary') + '">' + esc(u.role) + '</span></td><td>' + esc(u.leadManager || '—') + '</td>' +
+      '<td>' + (u.active ? '<span class="badge bg-success">Active</span>' : '<span class="badge bg-light text-dark">Inactive</span>') + '</td><td class="text-end"><button class="btn btn-sm btn-outline-primary py-0" data-edit-user="' + i + '"><i class="bi bi-pencil"></i></button></td></tr>').join('') + '</tbody>';
+  $('#lmTable').innerHTML = '<thead class="table-light"><tr><th>Employee Name</th><th>Department</th><th>Phone</th><th>Email</th><th>Status</th><th></th></tr></thead><tbody>' +
+    a.leadManagers.map((l, i) => '<tr><td class="fw-semibold">' + esc(l.name) + '</td><td>' + esc(l.department) + '</td><td>' + esc(l.phone) + '</td><td>' + esc(l.email) + '</td>' +
+      '<td>' + (l.active ? '<span class="badge bg-success">Active</span>' : '<span class="badge bg-light text-dark">Inactive</span>') + '</td><td class="text-end"><button class="btn btn-sm btn-outline-primary py-0" data-edit-lm="' + i + '"><i class="bi bi-pencil"></i></button></td></tr>').join('') + '</tbody>';
+  const sf = $('#settingsForm');
+  Object.keys(a.settings).forEach(k => { if (sf.elements[k]) sf.elements[k].value = a.settings[k]; });
+  if (!sf.elements.ID_PREFIX.value) sf.elements.ID_PREFIX.value = 'U2-VIS';
+  idPreview();
+  const mand = (a.settings.MANDATORY_FIELDS === undefined ? 'purpose,idType,idNo' : a.settings.MANDATORY_FIELDS).split(',').map(x => x.trim());
+  $('#mandBoxes').innerHTML = Object.keys(FIELD_LABELS).map(k =>
+    '<div class="form-check"><input class="form-check-input mand-box" type="checkbox" id="mb_' + k + '" value="' + k + '"' + (mand.indexOf(k) >= 0 ? ' checked' : '') + '>' +
+    '<label class="form-check-label" for="mb_' + k + '">' + FIELD_LABELS[k] + '</label></div>').join('');
+}
+
+function idPreview() {
+  const p = ($('#settingsForm').elements.ID_PREFIX.value || 'U2-VIS').toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  const d = new Date();
+  $('#idPreview').textContent = 'Example: ' + p + '-00001/' + String(d.getFullYear()).slice(-2) + '-' + pad(d.getMonth() + 1);
+}
+
+/* ---------- delete / recycle bin ---------- */
+let deleteId = null;
+function askDelete(id) {
+  deleteId = id; $('#delId').textContent = id; $('#deleteForm').reset();
+  const dm = $('#detailModal');
+  if (dm.classList.contains('show')) { dm.addEventListener('hidden.bs.modal', () => modal('deleteModal').show(), { once: true }); modal('detailModal').hide(); }
+  else modal('deleteModal').show();
+}
+function doDelete(e) {
+  e.preventDefault();
+  const reason = e.target.reason.value.trim(); if (!reason) return;
+  api('deleteVisitor', S.token, deleteId, reason).then(() => {
+    modal('deleteModal').hide(); modal('detailModal').hide();
+    toast(deleteId + ' moved to Recycle Bin');
+    S.visitors = S.visitors.filter(v => v.id !== deleteId); applySearch();
+    S.inside = S.inside.filter(v => v.id !== deleteId); setInsideBadge(S.inside.length);
+    if (S.page === 'inside') renderInside();
+    if (S.page === 'dashboard') loadDashboard(true);
+  }).catch(er => toast(er.message, 'danger'));
+}
+function loadBin() {
+  api('getRecycleBin', S.token).then(renderBin).catch(e => toast(e.message, 'danger'));
+}
+function renderBin(list) {
+  $('#binTable').innerHTML = '<thead class="table-light"><tr><th>ID</th><th>Name</th><th>Phone</th><th>Person to Meet</th><th>Visit</th><th>Deleted</th><th>By</th><th>Reason</th><th></th></tr></thead><tbody>' +
+    (list.length ? list.map(v => '<tr><td class="fw-semibold">' + esc(v.id) + '</td><td>' + esc(v.name) + '</td><td>' + esc(v.phone) + '</td><td>' + esc(v.leadManager) + '</td><td class="text-nowrap">' + fmtDT(v.inTime) +
+      '</td><td class="text-nowrap">' + fmtDT(v.deletedAt) + '</td><td>' + esc(v.deletedBy) + '</td><td>' + esc(v.reason) + '</td><td class="text-nowrap">' +
+      '<button class="btn btn-sm btn-success py-0" data-restore="' + esc(v.id) + '"><i class="bi bi-arrow-counterclockwise"></i> Restore</button> ' +
+      '<button class="btn btn-sm btn-outline-danger py-0" data-purge="' + esc(v.id) + '" title="Delete forever"><i class="bi bi-x-lg"></i></button></td></tr>').join('')
+      : '<tr><td colspan="9" class="text-center text-muted py-4">Recycle Bin is empty</td></tr>') + '</tbody>';
+}
+
+/* ---------- backups ---------- */
+function loadBackups() {
+  api('listBackups', S.token).then(renderBackups).catch(e => toast(e.message, 'danger'));
+}
+function renderBackups(r) {
+  $('#autoBackupState').innerHTML = r.autoBackup ? '<span class="text-success"><i class="bi bi-check-circle"></i> Daily auto-backup is ON (around 1 AM)</span>'
+    : '<span class="text-danger"><i class="bi bi-x-circle"></i> Daily auto-backup is OFF – run <b>setup</b> once in the script editor</span>';
+  $('#backupFolderLink').href = r.folderUrl;
+  $('#backupTable').innerHTML = '<thead class="table-light"><tr><th>Backup</th><th>Taken</th><th></th></tr></thead><tbody>' +
+    (r.backups.length ? r.backups.map(b => '<tr><td><a target="_blank" href="' + esc(b.url) + '">' + esc(b.name) + '</a></td><td class="text-nowrap">' + fmtDT(b.created) + '</td>' +
+      '<td class="text-end"><button class="btn btn-sm btn-outline-primary py-0" data-scan="' + esc(b.id) + '" data-name="' + esc(b.name) + '"><i class="bi bi-search"></i> Find missing records</button></td></tr>').join('')
+      : '<tr><td colspan="3" class="text-center text-muted py-3">No backups yet – click Backup now</td></tr>') + '</tbody>';
+}
+function scanBackupUI(id, name) {
+  loading(true, 'Comparing backup with current data…');
+  api('scanBackup', S.token, id).then(list => {
+    loading(false);
+    if (!list.length) { $('#scanResult').innerHTML = '<div class="alert alert-success small">No missing records – everything in <b>' + esc(name) + '</b> is still in the sheet (or in the Recycle Bin).</div>'; return; }
+    $('#scanResult').innerHTML = '<div class="card"><div class="card-body">' +
+      '<h6>' + list.length + ' record(s) in <b>' + esc(name) + '</b> are missing from the sheet</h6>' +
+      '<div class="table-responsive"><table class="table table-sm align-middle"><thead><tr><th><input type="checkbox" id="scanAll" checked></th><th>ID</th><th>Name</th><th>Phone</th><th>Person to Meet</th><th>Check-in</th><th>Status</th></tr></thead><tbody>' +
+      list.map(v => '<tr><td><input type="checkbox" class="scan-box" value="' + esc(v.id) + '" checked></td><td>' + esc(v.id) + '</td><td>' + esc(v.name) + '</td><td>' + esc(v.phone) + '</td><td>' + esc(v.leadManager) + '</td><td>' + fmtDT(v.inTime) + '</td><td>' + esc(v.status) + '</td></tr>').join('') +
+      '</tbody></table></div><button class="btn btn-success btn-sm" id="btnRestoreBackup" data-id="' + esc(id) + '"><i class="bi bi-arrow-counterclockwise"></i> Restore selected</button></div></div>';
+    $('#scanAll').onchange = e => $$('.scan-box').forEach(b => b.checked = e.target.checked);
+    $('#btnRestoreBackup').onclick = e => {
+      const ids = $$('.scan-box').filter(b => b.checked).map(b => b.value);
+      if (!ids.length) { toast('Select at least one record', 'warning'); return; }
+      e.currentTarget.disabled = true;
+      api('restoreFromBackup', S.token, id, ids).then(r => { toast(r.restored + ' record(s) restored'); $('#scanResult').innerHTML = ''; })
+        .catch(er => { e.currentTarget.disabled = false; toast(er.message, 'danger'); });
+    };
+  }).catch(e => { loading(false); toast(e.message, 'danger'); });
+}
+function openUser(u) {
+  const f = $('#userForm'); f.reset();
+  $('#uLM').innerHTML = '<option value="">—</option>' + S.admin.leadManagers.map(l => '<option>' + esc(l.name) + '</option>').join('');
+  $('#userModalTitle').textContent = u ? 'Edit user' : 'Add user';
+  f.elements.username.readOnly = !!u;
+  $('#pwHint').textContent = u ? '(leave blank to keep)' : '(min 6 chars)';
+  if (u) { f.elements.username.value = u.username; f.elements.name.value = u.name; f.elements.role.value = u.role; f.elements.leadManager.value = u.leadManager; f.elements.active.checked = u.active; }
+  else f.elements.active.checked = true;
+  modal('userModal').show();
+}
+function openLM(l) {
+  const f = $('#lmForm'); f.reset();
+  f.elements.original.value = l ? l.name : '';
+  if (l) { ['name', 'department', 'phone', 'email'].forEach(k => f.elements[k].value = l[k] || ''); f.elements.active.checked = l.active; }
+  else f.elements.active.checked = true;
+  modal('lmModal').show();
+}
+function refreshConfigAfterAdmin(cfg) {
+  if (cfg) { S.config = cfg; applyConfig(); }
+  else api('resume', S.token).then(r => { S.config = r.config; applyConfig(); }).catch(() => {});
+}
+
+/* ============================================================
+ *  EVENT BINDING
+ * ============================================================ */
+function bindUI() {
+  $('#loginForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const btn = $('#loginBtn'); btnBusy(btn, true); $('#loginErr').classList.add('d-none');
+    api('login', $('#loginUser').value, $('#loginPass').value).then(r => { btnBusy(btn, false); $('#loginPass').value = ''; startApp(r); })
+      .catch(err => { btnBusy(btn, false); $('#loginErr').textContent = err.message; $('#loginErr').classList.remove('d-none'); });
+  });
+  $('#btnLogout').addEventListener('click', e => { e.preventDefault(); api('logout', S.token).catch(() => {}); forceLogout(); });
+  $('#btnChangePw').addEventListener('click', e => { e.preventDefault(); $('#pwForm').reset(); modal('pwModal').show(); });
+  $('#pwForm').addEventListener('submit', e => {
+    e.preventDefault(); const f = e.target;
+    if (f.nw.value !== f.nw2.value) { toast('New passwords do not match', 'warning'); return; }
+    api('changePassword', S.token, f.old.value, f.nw.value).then(() => { modal('pwModal').hide(); toast('Password updated'); }).catch(er => toast(er.message, 'danger'));
+  });
+
+  // navigation (delegated)
+  document.addEventListener('click', e => {
+    const nav = e.target.closest('[data-page]');
+    if (nav) { e.preventDefault(); go(nav.dataset.page); return; }
+    const act = e.target.closest('[data-act]');
+    if (act) { e.preventDefault(); doAct(act.dataset.act, act.dataset.id, act); return; }
+    const out = e.target.closest('[data-out]');
+    if (out) { e.preventDefault(); checkOut(out.dataset.out, out); return; }
+    const view = e.target.closest('[data-view]');
+    if (view) { e.preventDefault(); viewVisitor(view.dataset.view); return; }
+    const kpi = e.target.closest('[data-kpi]');
+    if (kpi) {
+      const k = kpi.dataset.kpi;
+      if (k === 'inside' || k === 'overstay') go('inside');
+      else if (k === 'pending') go('gate');
+      else { go('visitors'); }
+      return;
+    }
+    const qr = e.target.closest('.quick-range');
+    if (qr) { e.preventDefault(); setRange(qr.dataset.r); return; }
+    const eu = e.target.closest('[data-edit-user]');
+    if (eu) { openUser(S.admin.users[+eu.dataset.editUser]); return; }
+    const el = e.target.closest('[data-edit-lm]');
+    if (el) { openLM(S.admin.leadManagers[+el.dataset.editLm]); return; }
+    const rs = e.target.closest('[data-restore]');
+    if (rs) { rs.disabled = true; api('restoreVisitor', S.token, rs.dataset.restore).then(l => { renderBin(l); toast(rs.dataset.restore + ' restored'); }).catch(er => { rs.disabled = false; toast(er.message, 'danger'); }); return; }
+    const pg = e.target.closest('[data-purge]');
+    if (pg) { if (!confirm('Delete ' + pg.dataset.purge + ' forever? This cannot be undone from the app.')) return; api('purgeVisitor', S.token, pg.dataset.purge).then(renderBin).catch(er => toast(er.message, 'danger')); return; }
+    const sc = e.target.closest('[data-scan]');
+    if (sc) { scanBackupUI(sc.dataset.scan, sc.dataset.name); return; }
+  });
+
+  $('#btnDashRefresh').addEventListener('click', () => loadDashboard());
+  $('#btnGateRefresh').addEventListener('click', () => { loadGate(); refreshInsideBadge(); });
+  $('#btnWaitNext').addEventListener('click', () => { $('#waitModal').addEventListener('hidden.bs.modal', newVisitor, { once: true }); modal('waitModal').hide(); });
+
+  // entry
+  $('#btnCamStart').addEventListener('click', startCamera);
+  $('#btnCapture').addEventListener('click', capture);
+  $('#btnSwitch').addEventListener('click', () => { S.facing = S.facing === 'user' ? 'environment' : 'user'; startCamera(); });
+  $('#btnRetake').addEventListener('click', () => { S.raw = null; S.photo = null; startCamera(); });
+  $$('.photo-input').forEach(i => i.addEventListener('change', onPhotoFile));
+  $('#btnGeo').addEventListener('click', () => getLocation());
+  $('#fPhone').addEventListener('input', onPhoneInput);
+  $('#entryForm').addEventListener('submit', e => e.preventDefault());   // never auto-submit
+  $('#entryForm').addEventListener('keydown', entryKeydown);
+  $('#entryForm').addEventListener('input', e => e.target.classList.remove('is-invalid'));
+  $('#btnSubmitEntry').addEventListener('click', reviewEntry);
+  $('#btnConfirmEntry').addEventListener('click', confirmEntry);
+  $('#btnResetEntry').addEventListener('click', () => { resetEntry(); initEntry(); });
+  $('#btnPrintPass').addEventListener('click', () => printPass());
+  $('#btnPassNew').addEventListener('click', () => {
+    const pm = $('#passModal');
+    pm.addEventListener('hidden.bs.modal', newVisitor, { once: true });
+    modal('passModal').hide();
+  });
+
+  // inside
+  $('#insideSearch').addEventListener('input', renderInside);
+  $('#btnInsideRefresh').addEventListener('click', loadInside);
+  $('#btnQuickOut').addEventListener('click', () => { checkOut($('#quickOutId').value); $('#quickOutId').value = ''; });
+  $('#quickOutId').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('#btnQuickOut').click(); } });
+
+  // visitors
+  $('#btnFilter').addEventListener('click', loadVisitors);
+  $('#flSearch').addEventListener('input', () => { S.visPage = 1; applySearch(); });
+  $('#visPrev').addEventListener('click', () => { S.visPage--; renderVisitors(); });
+  $('#visNext').addEventListener('click', () => { S.visPage++; renderVisitors(); });
+  $('#btnCsv').addEventListener('click', exportCsv);
+  $('#btnToSheet').addEventListener('click', e => exportSheet(e.currentTarget));
+
+  // reports
+  $('#btnRunReport').addEventListener('click', runReport);
+  $('#rpType').addEventListener('change', runReport);
+  $('#btnRpCsv').addEventListener('click', reportCsv);
+  $('#btnRpSheet').addEventListener('click', e => reportSheet(e.currentTarget));
+
+  // admin
+  $('#btnAddUser').addEventListener('click', () => openUser(null));
+  $('#deleteForm').addEventListener('submit', doDelete);
+  $('#btnCoCam').addEventListener('click', coStart);
+  $('#btnCoCapture').addEventListener('click', coCapture);
+  $('#btnCoSwitch').addEventListener('click', () => { CO.facing = CO.facing === 'user' ? 'environment' : 'user'; coStart(); });
+  $('#btnCoRetake').addEventListener('click', () => { CO.raw = null; CO.photo = null; $('#coPreview').classList.add('d-none'); $('#coPlaceholder').classList.remove('d-none'); $('#btnCoRetake').classList.add('d-none'); $('#btnCoCam').classList.remove('d-none'); if (IS_TOUCH) coCamStatus('Tap Take Photo', 'secondary'); else coStart(); });
+  $$('.co-photo-input').forEach(i => i.addEventListener('change', coFile));
+  $('#btnCoGeo').addEventListener('click', coLocate);
+  $('#btnCoConfirm').addEventListener('click', confirmCheckout);
+  $('#coModal').addEventListener('hidden.bs.modal', () => { coStop(); CO.v = null; });
+  $('#settingsForm').elements.ID_PREFIX.addEventListener('input', idPreview);
+  $('#tabBinBtn').addEventListener('shown.bs.tab', loadBin);
+  $('#tabBackupBtn').addEventListener('shown.bs.tab', loadBackups);
+  $('#btnBackupNow').addEventListener('click', e => {
+    const b = e.currentTarget; b.disabled = true; toast('Taking backup…', 'info');
+    api('backupNow', S.token).then(r => { b.disabled = false; renderBackups(r); toast('Backup saved'); }).catch(er => { b.disabled = false; toast(er.message, 'danger'); });
+  });
+  $('#btnAddLM').addEventListener('click', () => openLM(null));
+  $('#userForm').addEventListener('submit', e => {
+    e.preventDefault(); const f = e.target;
+    const u = { username: f.username.value, name: f.elements.name.value, role: f.role.value, leadManager: f.leadManager.value, password: f.password.value, active: f.active.checked };
+    api('saveUser', S.token, u).then(a => { S.admin = a; renderAdmin(); modal('userModal').hide(); toast('User saved'); }).catch(er => toast(er.message, 'danger'));
+  });
+  $('#lmForm').addEventListener('submit', e => {
+    e.preventDefault(); const f = e.target;
+    const l = { name: f.elements.name.value, department: f.department.value, phone: f.phone.value, email: f.email.value, active: f.active.checked };
+    api('saveLeadManager', S.token, l, f.original.value).then(a => { S.admin = a; renderAdmin(); modal('lmModal').hide(); toast('Employee saved'); refreshConfigAfterAdmin(); }).catch(er => toast(er.message, 'danger'));
+  });
+  $('#settingsForm').addEventListener('submit', e => {
+    e.preventDefault(); const f = e.target; const s = {};
+    f.elements.MANDATORY_FIELDS.value = $$('.mand-box').filter(b => b.checked).map(b => b.value).join(', ');
+    Array.from(f.elements).forEach(el => { if (el.name) s[el.name] = el.value; });
+    api('saveSettings', S.token, s).then(r => { S.admin = r.admin; renderAdmin(); refreshConfigAfterAdmin(r.config); toast('Settings saved'); }).catch(er => toast(er.message, 'danger'));
+  });
+}
+</script>
