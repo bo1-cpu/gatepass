@@ -12,10 +12,10 @@ SRC, WEB, OUT = ROOT / 'apps-script', ROOT / 'web', ROOT / (sys.argv[1] if len(s
 
 BRIDGE = r"""
 <link rel="manifest" href="manifest.webmanifest">
-<meta name="theme-color" content="#1e3a8a">
+<meta name="theme-color" content="#ffffff">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Gate Pass">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" href="icons/favicon.png">

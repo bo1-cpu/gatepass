@@ -16,6 +16,14 @@ Google Sheets + Apps Script · no server · works on desktop and mobile
 | Roles | **Admin** (everything) · **Guard** (all visitors, no admin) · **User** (only visitors who came to meet them, enforced on the server) |
 | Other | Salted SHA-256 passwords, 6-hour sessions, lock-out after 5 failed logins, optional email to the Person to Meet on arrival, audit log sheet |
 
+## v4.0 – sign out, MPL design, fixes
+- Sign out from the profile sheet (tap your initials), the top bar or the sidebar. The server session ends and the device is cleared.
+- MPL Tasks look; bottom tabs on phones, sidebar on desktop; in-app confirm boxes instead of browser pop-ups.
+- Sessions are stored in the script cache plus script properties (12 h, sliding), so people are no longer signed out at random.
+- Faster: cached users, cached badge counts (15 s, cleared on every change), batched row writes, per-request caching of sheet reads.
+- Fixes: escaped text in emails; photos no longer publicly shared; employees' phone lookup limited to their own visitors; export dates; delete-forever locked; duplicate-visit check repeated inside the lock; the action page can't be framed by other sites.
+- Upgrade: replace Code.gs, Index, Styles, JS, Action → Manage deployments → New version.
+
 ## Upgrading from v1 → v2 (if you already deployed v1)
 1. In Apps Script, replace the full contents of **Code.gs, Index, Styles, JS** with the new files (Ctrl+A → Delete → paste each one).
 2. Select **setup** → **Run** once and approve the new permission (it's for the daily backup). Your data, users and settings stay as they are. Setup adds the new **RecycleBin** sheet, the new settings, the edit warning on the sheets, and the daily backup.

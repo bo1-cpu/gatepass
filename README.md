@@ -1,5 +1,19 @@
 # Gate Pass – company mobile app
 
+## What's new in v4.0 (Dec 2026)
+- **Sign out**: tap your initials (top-right) → **Sign out**. On a computer there's also a Sign out button in the top bar and the sidebar. Signing out ends the session on the server and clears all of that user's data from the phone.
+- **New MPL design**, matching the MPL Tasks app: Barlow fonts, MPL blue, a bottom tab bar on phones, a sidebar on computers, and a redesigned sign-in screen, dashboard, cards and gate-pass email page.
+- **Stays signed in** after the app is closed, until the user signs out. Sessions no longer end at random, and they extend automatically during a long shift.
+- **Faster**: logins and badge counts are cached, sheet writes are batched, and the app stops polling while it's in the background.
+- **Bug fixes**: the previous user's data stayed in memory after a logout; Reject/Cancel buttons stayed stuck after you closed the reason box; opening the app offline signed you out; approval emails didn't escape visitor text; employees could look up any visitor's details by phone; visitor photos were publicly shared; the Google Sheet export showed raw numbers for dates; delete-forever wasn't locked.
+
+### How to update to v4.0
+1. **Apps Script**: replace **Code.gs, Index, Styles, JS, Action** with the files in `apps-script/`. Then **Deploy → Manage deployments → ✏️ Edit → Version: New version → Deploy**. The URL stays the same.
+2. **GitHub**: upload the changed files (`apps-script/`, `web/sw.js`, `web/manifest.webmanifest`, `tools/build_site.py`, `android/…`) to the repo. The website rebuilds in about 1 minute, and phones get the new screens the next time the app opens.
+3. **Android app (optional)**: only the status-bar colours changed, to white to match the new design. Run **Build Android app** if you want them. The current v9 APK works with the new screens.
+4. Everyone signs in once more after the update.
+
+
 This repository turns the Visitor Gate Pass system into:
 
 - **An app website** (GitHub Pages, free). It's installable on any phone, and the **live camera works**.

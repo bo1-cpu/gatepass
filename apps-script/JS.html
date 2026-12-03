@@ -33,29 +33,65 @@ function hasGeo(lat, lng) { return lat !== '' && lat !== null && lng !== '' && l
 
 /* ---------- server bridge ---------- */
 function api(fn, ...args) {
+  const tok = S.token;
   return new Promise((resolve, reject) => {
     google.script.run
-      .withSuccessHandler(resolve)
+      .withSuccessHandler(r => { if (tok && S.token !== tok) return; resolve(r); })   // reply for a user who has signed out → ignore
       .withFailureHandler(err => {
         const msg = String((err && err.message) || err).replace(/^(Exception|Error):\s*/, '');
-        if (msg.indexOf('SESSION_EXPIRED') >= 0) { forceLogout(); toast('Session expired – please sign in again.', 'warning'); }
+        if (msg.indexOf('SESSION_EXPIRED') >= 0) {
+          if (S.token) { forceLogout(); toast('Your session has ended – please sign in again.', 'warning'); }
+          reject(new Error('Please sign in again.')); return;
+        }
         reject(new Error(msg));
       })[fn](...args);
   });
 }
-function loading(on, text) { $('#loader').classList.toggle('d-none', !on); $('#loaderText').textContent = text || 'Loading…'; }
+function loading(on, text) {
+  const l = $('#loader');
+  l.classList.toggle('d-none', !on);
+  if (!on) l.classList.remove('boot');                 // the logo splash is only for the first load
+  $('#loaderText').textContent = text || 'Loading…';
+}
+const TOAST_ICON = { success: 'bi-check-circle-fill', danger: 'bi-exclamation-octagon-fill', warning: 'bi-exclamation-triangle-fill', info: 'bi-info-circle-fill' };
 function toast(msg, type) {
+  type = type || 'success';
+  const box = $('#toastBox');
+  while (box.children.length >= 3) box.firstChild.remove();          // never pile up more than 3
   const el = document.createElement('div');
-  el.className = 'toast align-items-center text-bg-' + (type || 'success') + ' border-0';
-  el.innerHTML = '<div class="d-flex"><div class="toast-body">' + esc(msg) + '</div><button class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button></div>';
-  $('#toastBox').appendChild(el);
-  const t = new bootstrap.Toast(el, { delay: 4000 }); t.show();
-  el.addEventListener('hidden.bs.toast', () => el.remove());
+  el.className = 'gp-toast ' + type;
+  el.setAttribute('role', type === 'danger' ? 'alert' : 'status');
+  el.innerHTML = '<i class="bi ' + (TOAST_ICON[type] || TOAST_ICON.info) + '"></i><span>' + esc(msg) + '</span><button type="button" aria-label="Close"><i class="bi bi-x-lg"></i></button>';
+  box.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('on'));
+  const close = () => { el.classList.remove('on'); setTimeout(() => el.remove(), 220); };
+  el.querySelector('button').onclick = close;
+  setTimeout(close, type === 'danger' ? 6000 : 4000);
 }
 function btnBusy(btn, on) { if (!btn) return; btn.disabled = on; const sp = btn.querySelector('.spinner-border'); if (sp) sp.classList.toggle('d-none', !on); }
-function store(k, v) { try { v === null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, v); } catch (e) {} }
-function load(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
+/* The sign-in is kept on this device (also after the app is closed) until the user taps Sign out
+   or the server session ends. */
+function store(k, v) { try { if (v === null) { localStorage.removeItem(k); sessionStorage.removeItem(k); } else localStorage.setItem(k, v); } catch (e) {} }
+function load(k) { try { return localStorage.getItem(k) || sessionStorage.getItem(k); } catch (e) { return null; } }
 const modal = id => bootstrap.Modal.getOrCreateInstance(document.getElementById(id));
+const AV_COLORS = ['#04588A', '#1E8A4C', '#B86E00', '#6D4BB0', '#0B7285', '#C8372D', '#4A535B', '#0684C6'];
+function initials(n) { const p = String(n || '?').trim().split(/\s+/); return ((p[0] || '?')[0] + (p.length > 1 ? p[p.length - 1][0] : '')).toUpperCase(); }
+function avColor(n) { let h = 0; String(n || '').split('').forEach(c => h = (h * 31 + c.charCodeAt(0)) >>> 0); return AV_COLORS[h % AV_COLORS.length]; }
+const PAGE_TITLES = { dashboard: 'Dashboard', entry: 'New visitor', gate: 'Approvals', inside: 'On premises', visitors: 'Visitor log', reports: 'Reports', admin: 'Administration' };
+const ROLE_LABEL = { Admin: 'Administrator', Guard: 'Security', User: 'Employee' };
+
+/** Yes/No box (replaces the browser's confirm(), which looks out of place in the app) → Promise<boolean> */
+function askConfirm(title, text, okLabel, okClass, icon) {
+  return new Promise(resolve => {
+    let answer = false;
+    $('#cfTitle').textContent = title; $('#cfText').textContent = text || '';
+    $('#cfIcon').innerHTML = '<span class="kpi-ic d-inline-grid ' + (okClass === 'btn-danger' ? 'tone-red' : 'tone-blue') + '" style="width:52px;height:52px;border-radius:16px;place-items:center;font-size:1.4rem"><i class="bi ' + (icon || 'bi-question-lg') + '"></i></span>';
+    const ok = $('#cfOk'); ok.textContent = okLabel || 'OK'; ok.className = 'btn flex-fill ' + (okClass || 'btn-primary');
+    ok.onclick = () => { answer = true; modal('confirmModal').hide(); };
+    $('#confirmModal').addEventListener('hidden.bs.modal', () => resolve(answer), { once: true });
+    modal('confirmModal').show();
+  });
+}
 
 /* ============================================================
  *  AUTH
@@ -73,18 +109,32 @@ document.addEventListener('DOMContentLoaded', () => {
   bindUI();
   const t = load('vms_token');
   if (t) {
-    api('resume', t).then(startApp).catch(() => { store('vms_token', null); showLogin(); });
+    api('resume', t).then(startApp).catch(e => {
+      // only forget the sign-in if the server says it has ended – not when the phone is offline
+      if (/sign in again|SESSION_EXPIRED/i.test(e.message)) store('vms_token', null);
+      showLogin(/sign in again/i.test(e.message) ? '' : e.message);
+    });
   } else showLogin();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.token) refreshInsideBadge(); });
 });
 
-function showLogin() { loading(false); $('#appView').classList.add('d-none'); $('#loginView').classList.remove('d-none'); $('#loginUser').focus(); }
+function showLogin(err) {
+  loading(false);
+  $('#appView').classList.add('d-none'); $('#loginView').classList.remove('d-none');
+  const le = $('#loginErr'); le.classList.toggle('d-none', !err); le.textContent = err || '';
+  if (!IS_TOUCH) $('#loginUser').focus();
+}
 
 function startApp(res) {
   S.token = res.token; S.user = res.user; S.config = res.config;
   store('vms_token', S.token);
   $('#loginView').classList.add('d-none'); $('#appView').classList.remove('d-none');
-  $('#userName').textContent = S.user.name || S.user.username;
-  $('#userRole').textContent = S.user.role;
+  $('#signedOutMsg').classList.add('d-none');
+  const nm = S.user.name || S.user.username;
+  $$('.js-av').forEach(e => { e.textContent = initials(nm); e.style.background = avColor(nm); });
+  $$('.js-uname').forEach(e => e.textContent = nm);
+  $$('.js-urole').forEach(e => e.textContent = (ROLE_LABEL[S.user.role] || S.user.role) + (S.user.leadManager && S.user.role === 'User' ? ' · ' + S.user.leadManager : '') + ' · @' + S.user.username);
+  $('#appVer').textContent = 'Gate Pass v4.0' + (window.AndroidApp && window.AndroidApp.version ? ' · Android app ' + window.AndroidApp.version() : '');
   $$('.admin-only').forEach(e => e.classList.toggle('d-none', S.user.role !== 'Admin'));
   applyConfig();
   loading(false);
@@ -92,7 +142,7 @@ function startApp(res) {
   go(S.user.role === 'User' ? 'gate' : 'dashboard');
   refreshInsideBadge();
   clearInterval(S.pollTimer);
-  S.pollTimer = setInterval(refreshInsideBadge, 20000);
+  S.pollTimer = setInterval(() => { if (!document.hidden) refreshInsideBadge(); }, 20000);   // no polling while the app is in the background
   clearInterval(S.tickTimer);
   S.tickTimer = setInterval(tick, 1000);
 }
@@ -113,11 +163,45 @@ function applyConfig() {
   $$('.mand').forEach(e => e.classList.toggle('d-none', (c.mandatory || []).indexOf(e.dataset.f) < 0));
 }
 
+/** Sign out button: confirm, end the session on the server, then wipe everything from this device. */
+function signOut() {
+  if (!S.token) return;
+  askConfirm('Sign out?', 'You will need your username and password to sign in again.', 'Sign out', 'btn-danger', 'bi-box-arrow-right').then(yes => {
+    if (!yes) return;
+    const tok = S.token;
+    api('logout', tok).catch(() => {});                      // server forgets the session (fire and forget)
+    forceLogout();
+    $('#signedOutMsg').classList.remove('d-none');
+  });
+}
+
+/** Clears the session and every bit of the previous user's data held in memory, so the next person
+    who signs in on this phone never sees it. */
 function forceLogout() {
-  store('vms_token', null); S.token = null; stopCamera();
+  store('vms_token', null);
+  S.token = null; S.user = null; S.page = null;
+  stopCamera(); coStop();
   clearInterval(S.dashTimer); clearInterval(S.tickTimer); clearInterval(S.pollTimer);
-  $$('.modal.show').forEach(m => bootstrap.Modal.getInstance(m).hide());
+  $$('.modal.show').forEach(m => { const i = bootstrap.Modal.getInstance(m); if (i) i.hide(); });
+  const sh = bootstrap.Offcanvas.getInstance($('#meSheet')); if (sh) sh.hide();
+  Object.keys(S.charts).forEach(k => { try { S.charts[k].destroy(); } catch (e) {} });
+  Object.assign(S, { visitors: [], filtered: [], visPage: 1, inside: [], charts: {}, photoCache: {}, photoPending: {},
+    raw: null, rawTime: null, photo: null, geo: null, report: null, admin: null, pending: null, submitting: false,
+    currentPass: null, counts: null, gate: null });
+  Object.assign(CO, { v: null, raw: null, rawTime: null, photo: null, geo: null, busy: false });
+  ['#kpiGrid', '#heroStats', '#recentTable', '#gatePending', '#gateApproved', '#gateClosed', '#insideGrid', '#visTable', '#visCards',
+   '#rpTable', '#usersTable', '#lmTable', '#binTable', '#backupTable', '#scanResult', '#passPrint', '#detailBody', '#reviewBody', '#printArea']
+    .forEach(id => { const el = $(id); if (el) el.innerHTML = ''; });
+  ['#flFrom', '#flTo', '#flSearch', '#insideSearch', '#quickOutId', '#rpFrom', '#rpTo', '#loginPass'].forEach(id => { const el = $(id); if (el) el.value = ''; });
+  try { resetEntry(); } catch (e) {}
+  setBadges(0, 0);
+  window.scrollTo(0, 0);
   showLogin();
+}
+
+function setBadges(gate, inside) {
+  $$('.b-gate').forEach(e => { e.textContent = gate; e.classList.toggle('zero', !gate); });
+  $$('.b-inside').forEach(e => { e.textContent = inside; e.classList.toggle('zero', !inside); });
 }
 
 /* ============================================================
@@ -128,11 +212,11 @@ function go(page) {
   S.page = page;
   $$('.page').forEach(p => p.classList.add('d-none'));
   $('#page-' + page).classList.remove('d-none');
-  $$('#mainNav .nav-link[data-page]').forEach(a => a.classList.toggle('active', a.dataset.page === page));
-  const nav = $('#mainNav'); if (nav.classList.contains('show')) bootstrap.Collapse.getOrCreateInstance(nav).hide();
+  $$('.side-nav [data-page], .bnav [data-page]').forEach(a => a.classList.toggle('active', a.dataset.page === page));
+  const sh = bootstrap.Offcanvas.getInstance($('#meSheet')); if (sh) sh.hide();
+  $('#topTitle').textContent = PAGE_TITLES[page] || 'Gate Pass';
   clearInterval(S.dashTimer);
   if (page !== 'entry') stopCamera();
-  $$('.fab').forEach(f => f.classList.toggle('d-none', page === 'entry'));
   window.scrollTo(0, 0);
   if (page === 'dashboard') { loadDashboard(); S.dashTimer = setInterval(() => loadDashboard(true), 60000); }
   if (page === 'entry') initEntry();
@@ -147,7 +231,7 @@ function go(page) {
 window.appBack = function () {
   const open = $$('.modal.show');
   if (open.length) { bootstrap.Modal.getInstance(open[open.length - 1]).hide(); return true; }
-  const nav = $('#mainNav'); if (nav && nav.classList.contains('show')) { bootstrap.Collapse.getOrCreateInstance(nav).hide(); return true; }
+  const sheet = $('#meSheet'); if (sheet && sheet.classList.contains('show')) { bootstrap.Offcanvas.getOrCreateInstance(sheet).hide(); return true; }
   const home = S.user ? (S.user.role === 'User' ? 'gate' : 'dashboard') : null;
   if (home && S.page && S.page !== home) { go(home); return true; }
   return false;
@@ -160,18 +244,27 @@ function tick() {
 /* ============================================================
  *  DASHBOARD
  * ============================================================ */
-const PALETTE = ['#2563eb', '#16a34a', '#f59e0b', '#dc2626', '#7c3aed', '#0891b2', '#db2777', '#65a30d', '#ea580c', '#475569'];
+const PALETTE = ['#0684C6', '#04588A', '#1E8A4C', '#E3A21A', '#C8372D', '#6D4BB0', '#0B91A8', '#4A535B', '#B9733E', '#8C99A6'];
+const KPI_TONE = { primary: 'tone-blue', success: 'tone-green', secondary: 'tone-grey', danger: 'tone-red', info: 'tone-teal', warning: 'tone-amber', dark: 'tone-violet' };
+function greeting() { const h = new Date().getHours(); return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening'; }
+if (window.Chart) { Chart.defaults.font.family = "Barlow, Roboto, 'Segoe UI', sans-serif"; Chart.defaults.color = '#6B7782'; }
 
 function loadDashboard(silent) {
   if (!silent) loading(true, 'Loading dashboard…');
   api('getDashboard', S.token).then(d => {
     loading(false);
+    if (!S.token) return;
     $('#dashUpdated').textContent = 'Updated ' + fmtDT(d.generatedAt);
-    $('#kpiGrid').innerHTML = d.kpis.map(k =>
-      '<div class="col"><div class="card kpi h-100 cursor" style="border-left-color:var(--bs-' + k.color + ')" data-kpi="' + k.key + '"><div class="card-body d-flex justify-content-between align-items-center">' +
-      '<div><div class="kpi-val text-' + k.color + '">' + k.value + '</div><div class="kpi-lbl">' + esc(k.label) + '</div></div>' +
-      '<i class="bi ' + k.icon + ' kpi-ic text-' + k.color + '"></i></div></div></div>').join('');
-    const ins = d.kpis.find(k => k.key === 'inside'); if (ins) setInsideBadge(ins.value);
+    const K = {}; d.kpis.forEach(k => K[k.key] = k);
+    $('#heroHello').textContent = greeting() + ',';
+    $('#heroName').textContent = (S.user.name || S.user.username).split(' ')[0];
+    $('#heroStats').innerHTML = [['inside', 'on premises'], ['pending', 'awaiting approval'], ['today', 'visitors today']]
+      .filter(x => K[x[0]]).map(x => '<div><b>' + K[x[0]].value + '</b>' + x[1] + '</div>').join('');
+    $('#kpiGrid').innerHTML = d.kpis.filter(k => ['inside', 'pending', 'today'].indexOf(k.key) < 0 || window.innerWidth >= 1200).map(k =>
+      '<div class="col"><div class="card kpi cursor" data-kpi="' + k.key + '">' +
+      '<span class="kpi-ic ' + (KPI_TONE[k.color] || 'tone-blue') + '"><i class="bi ' + k.icon + '"></i></span>' +
+      '<div class="min-w-0"><div class="kpi-val">' + k.value + '</div><div class="kpi-lbl">' + esc(k.label) + '</div></div></div></div>').join('');
+    if (K.inside) setInsideBadge(K.inside.value);
 
     chart('chTrend', 'line', d.charts.trend.labels, d.charts.trend.values, { fill: true });
     chart('chType', 'doughnut', d.charts.visitType.labels, d.charts.visitType.values);
@@ -194,25 +287,26 @@ function chart(id, type, labels, values, o) {
     type: type,
     data: { labels: labels, datasets: [{
       data: values, label: 'Visitors',
-      backgroundColor: round ? PALETTE : (type === 'line' ? 'rgba(37,99,235,.15)' : '#2563eb'),
-      borderColor: round ? '#fff' : '#2563eb', borderWidth: round ? 2 : 2,
-      fill: !!o.fill, tension: .3, borderRadius: type === 'bar' ? 4 : 0, pointRadius: type === 'line' ? 2 : 0
+      backgroundColor: round ? PALETTE : (type === 'line' ? 'rgba(6,132,198,.12)' : '#0684C6'),
+      borderColor: round ? '#fff' : '#0684C6', borderWidth: 2,
+      fill: !!o.fill, tension: .35, borderRadius: type === 'bar' ? 6 : 0, pointRadius: type === 'line' ? 2 : 0, maxBarThickness: 34
     }] },
     options: {
       responsive: true, maintainAspectRatio: false, indexAxis: o.horizontal ? 'y' : 'x',
-      plugins: { legend: { display: round, position: 'bottom', labels: { boxWidth: 12 } } },
-      scales: round ? {} : { x: { grid: { display: false }, ticks: { precision: 0 } }, y: { beginAtZero: true, ticks: { precision: 0 } } }
+      cutout: type === 'doughnut' ? '62%' : undefined,
+      plugins: { legend: { display: round, position: 'bottom', labels: { boxWidth: 10, usePointStyle: true } } },
+      scales: round ? {} : { x: { grid: { display: false }, ticks: { precision: 0 } }, y: { beginAtZero: true, grid: { color: '#EEF2F5' }, border: { display: false }, ticks: { precision: 0 } } }
     }
   });
 }
 
-const ST_COLOR = { 'Pending Approval': 'warning text-dark', 'Approved': 'success', 'Rejected': 'danger', 'Cancelled': 'secondary', 'Inside': 'primary', 'Released': 'info text-dark', 'Checked Out': 'dark' };
-function statusBadge(s) { return '<span class="badge bg-' + (ST_COLOR[s] || 'secondary') + '">' + esc(s) + '</span>'; }
+const ST_CLASS = { 'Pending Approval': 'st-pending', 'Approved': 'st-approved', 'Rejected': 'st-rejected', 'Cancelled': 'st-cancelled', 'Inside': 'st-inside', 'Released': 'st-released', 'Checked Out': 'st-out' };
+function statusBadge(s) { return '<span class="pill ' + (ST_CLASS[s] || 'st-cancelled') + '">' + esc(s) + '</span>'; }
 const isSecurity = () => S.user.role !== 'User';
 const isHost = v => S.user.role === 'User' && S.user.leadManager && S.user.leadManager === v.leadManager;
 const canDecide = v => S.user.role === 'Admin' || isHost(v);
 const onPremises = v => v.status === 'Inside' || v.status === 'Released';
-function catBadge(c) { return c === 'New' ? '<span class="badge bg-info-subtle text-info-emphasis">New</span>' : '<span class="badge bg-warning-subtle text-warning-emphasis">Existing</span>'; }
+function catBadge(c) { return c === 'New' ? '<span class="pill cat-new">New</span>' : '<span class="pill cat-old">Existing</span>'; }
 
 /* ============================================================
  *  NEW ENTRY – camera, geo, form
@@ -339,11 +433,11 @@ function onPhoneInput() {
   phoneTimer = setTimeout(() => {
     $('#phoneInfo').innerHTML = '<span class="text-muted">Checking…</span>';
     api('lookupByPhone', S.token, p).then(r => {
-      if (!r) { $('#phoneInfo').innerHTML = '<span class="badge bg-info-subtle text-info-emphasis">New visitor</span>'; return; }
+      if (!r) { $('#phoneInfo').innerHTML = '<span class="pill cat-new">New visitor</span>'; return; }
       const f = $('#entryForm');
       ['name', 'email', 'company', 'address', 'idType', 'idNo', 'vehicleNo'].forEach(k => { if (r[k] && !f.elements[k].value) f.elements[k].value = r[k]; });
-      $('#phoneInfo').innerHTML = '<span class="badge bg-warning-subtle text-warning-emphasis">Returning visitor</span> <span class="text-muted">' + r.visits + ' visit(s), last ' + fmtDT(r.lastVisit) + '</span>' +
-        (r.inside ? ' <span class="badge bg-danger">Already inside!</span>' : '');
+      $('#phoneInfo').innerHTML = '<span class="pill cat-old">Returning visitor</span> <span class="text-muted">' + r.visits + ' visit(s)' + (r.lastVisit ? ', last ' + fmtDT(r.lastVisit) : '') + '</span>' +
+        (r.inside ? ' <span class="pill st-rejected">Already has an active visit</span>' : '');
     }).catch(() => { $('#phoneInfo').innerHTML = ''; });
   }, 400);
 }
@@ -353,7 +447,7 @@ function resetEntry() {
   f.reset(); f.classList.remove('was-validated');
   $$('.is-invalid', f).forEach(el => el.classList.remove('is-invalid'));
   $('#phoneInfo').innerHTML = '';
-  if (S.user.role === 'User') $('#fLM').value = S.user.leadManager;
+  if (S.user && S.user.role === 'User') $('#fLM').value = S.user.leadManager;
   stopCamera();
   S.raw = null; S.photo = null; S.pending = null;
   $('#camPreview').classList.add('d-none'); $('#camPreview').removeAttribute('src');
@@ -553,7 +647,10 @@ function lazyPhotos(root) {
 /* ============================================================
  *  INSIDE
  * ============================================================ */
-function setInsideBadge(n) { $('#insideBadge').textContent = n; $('#insideCount').textContent = n; }
+function setInsideBadge(n) {
+  $$('.b-inside').forEach(e => { e.textContent = n; e.classList.toggle('zero', !n); });
+  $('#insideCount').textContent = n;
+}
 /** Poll small counts every 20 s: badges + alert sound when something changes for this user */
 function refreshInsideBadge() {
   if (!S.token) return;
@@ -561,7 +658,8 @@ function refreshInsideBadge() {
     const prev = S.counts; S.counts = c;
     setInsideBadge(c.inside + c.released);
     $('#releasedCount').textContent = c.released + ' released';
-    $('#gateBadge').textContent = isSecurity() ? c.pending + c.approved : c.pending;
+    const g = isSecurity() ? c.pending + c.approved : c.pending;
+    $$('.b-gate').forEach(e => { e.textContent = g; e.classList.toggle('zero', !g); });
     if (!prev) return;
     const msgs = [];
     if (isSecurity() && c.approved > prev.approved) msgs.push(['A visitor has been APPROVED – admit at the gate', 'success', 'gate']);
@@ -615,7 +713,7 @@ function gateCard(v, kind) {
   return '<div class="col"><div class="card vis-card h-100 gate-' + kind + '"><div class="card-body d-flex gap-3">' +
     '<img class="ph cursor" data-photo="' + esc(v.id) + '" data-view="' + esc(v.id) + '" alt="">' +
     '<div class="flex-grow-1 min-w-0">' +
-      '<div class="d-flex justify-content-between gap-2"><span class="fw-bold text-truncate">' + esc(v.name) + '</span><span class="small text-primary fw-semibold text-nowrap">' + esc(v.id) + '</span></div>' +
+      '<div class="d-flex justify-content-between gap-2"><span class="v-name text-truncate">' + esc(v.name) + '</span><span class="v-id">' + esc(v.id) + '</span></div>' +
       '<div class="small text-muted text-truncate"><i class="bi bi-telephone"></i> ' + esc(v.phone) + (v.company ? ' · ' + esc(v.company) : '') + '</div>' +
       '<div class="small text-truncate"><i class="bi bi-person-workspace"></i> ' + esc(v.leadManager) + ' · ' + esc(v.visitType) + (v.purpose ? ' · ' + esc(v.purpose) : '') + '</div>' +
       info +
@@ -626,7 +724,7 @@ function renderGate() {
   const g = S.gate || { pending: [], approved: [], closed: [] };
   $('#gateTitle').textContent = isSecurity() ? 'Approvals – gate desk' : 'Visitors waiting for you';
   $('#gateSub').textContent = isSecurity() ? 'Visitors wait at the gate until the Person to Meet approves.' : 'Approve or reject visitors who came to meet you.';
-  const empty = t => '<div class="col-12"><div class="text-muted small ps-1">' + t + '</div></div>';
+  const empty = t => '<div class="col-12"><div class="empty-line">' + t + '</div></div>';
   $('#cntPending').textContent = g.pending.length; $('#cntApproved').textContent = g.approved.length; $('#cntClosed').textContent = g.closed.length;
   $('#gatePending').innerHTML = g.pending.length ? g.pending.map(v => gateCard(v, 'pending')).join('') : empty('Nobody waiting.');
   $('#gateApproved').innerHTML = g.approved.length ? g.approved.map(v => gateCard(v, 'approved')).join('') : empty('None.');
@@ -641,10 +739,14 @@ function askNote(title, text, okLabel, okClass, placeholder) {
     $('#noteInput').value = ''; $('#noteInput').placeholder = placeholder || '';
     const ok = $('#noteOk'); ok.textContent = okLabel; ok.className = 'btn ' + okClass;
     const f = $('#noteForm');
-    f.onsubmit = e => { e.preventDefault(); const v = $('#noteInput').value.trim(); if (!v) return; f.onsubmit = null; modal('noteModal').hide(); resolve(v); };
+    let value = null;
+    f.onsubmit = e => { e.preventDefault(); const v = $('#noteInput').value.trim(); if (!v) { $('#noteInput').focus(); return; } value = v; f.onsubmit = null; modal('noteModal').hide(); };
+    $('#noteModal').addEventListener('hidden.bs.modal', () => { f.onsubmit = null; resolve(value); }, { once: true });
     modal('noteModal').show(); setTimeout(() => $('#noteInput').focus(), 300);
   });
 }
+const CANCELLED = new Error('cancelled');
+const orCancel = v => { if (v === null || v === false) throw CANCELLED; return v; };
 function afterAction(msg) {
   toast(msg); refreshInsideBadge();
   if (S.page === 'gate') loadGate(true);
@@ -655,21 +757,21 @@ function afterAction(msg) {
 }
 function findLocal(id) { const g = S.gate || {}; return [].concat(g.pending || [], g.approved || [], g.closed || [], S.inside, S.visitors).find(v => v.id === id); }
 function doAct(act, id, btn) {
-  const fail = e => { if (btn) btn.disabled = false; toast(e.message, 'danger'); };
+  const fail = e => { if (btn) btn.disabled = false; if (e !== CANCELLED) toast(e.message, 'danger'); };
   const v = findLocal(id) || { id: id, name: id, leadManager: '' };
   if (btn) btn.disabled = true;
   if (act === 'approve') api('decideVisitor', S.token, id, 'approve', '').then(r => afterAction(r.name + ' approved – security can admit now')).catch(fail);
   else if (act === 'reject') askNote('Reject ' + v.name, 'Security will tell the visitor they cannot enter.', 'Reject', 'btn-danger', 'Reason')
-    .then(n => api('decideVisitor', S.token, id, 'reject', n)).then(r => afterAction(r.name + ' rejected')).catch(fail);
+    .then(orCancel).then(n => api('decideVisitor', S.token, id, 'reject', n)).then(r => afterAction(r.name + ' rejected')).catch(fail);
   else if (act === 'phone') askNote('Approved on phone', 'Record approval given by ' + v.leadManager + ' on the phone.', 'Approve', 'btn-success', 'Who approved and how (e.g. "Rahul, phone call")')
-    .then(n => api('decideVisitor', S.token, id, 'approve', 'Phone: ' + n)).then(r => afterAction(r.name + ' approved (phone)')).catch(fail);
+    .then(orCancel).then(n => api('decideVisitor', S.token, id, 'approve', 'Phone: ' + n)).then(r => afterAction(r.name + ' approved (phone)')).catch(fail);
   else if (act === 'cancel') askNote('Cancel ' + v.name, 'Use this if the visitor left or the request is withdrawn.', 'Cancel visit', 'btn-secondary', 'Reason')
-    .then(n => api('cancelVisitor', S.token, id, n)).then(() => afterAction(id + ' cancelled')).catch(fail);
+    .then(orCancel).then(n => api('cancelVisitor', S.token, id, n)).then(() => afterAction(id + ' cancelled')).catch(fail);
   else if (act === 'resend') api('resendApproval', S.token, id).then(() => { if (btn) btn.disabled = false; toast('Email sent to ' + v.leadManager); }).catch(fail);
   else if (act === 'admit') api('admitVisitor', S.token, id).then(nv => { afterAction(nv.name + ' admitted'); showPass(nv); }).catch(fail);
   else if (act === 'release') {
-    if (!confirm('Release ' + v.name + '? Security will then check them out.')) { if (btn) btn.disabled = false; return; }
-    api('releaseVisitor', S.token, id).then(r => afterAction(r.name + ' released – security will check out')).catch(fail);
+    askConfirm('Release ' + v.name + '?', 'The work is done. Security will then check the visitor out at the gate.', 'Release', 'btn-primary', 'bi-unlock')
+      .then(orCancel).then(() => api('releaseVisitor', S.token, id)).then(r => afterAction(r.name + ' released – security will check out')).catch(fail);
   }
 }
 
@@ -698,7 +800,7 @@ function renderInside() {
     .sort((a, b) => (b.status === 'Released') - (a.status === 'Released') || a.inTime - b.inTime);   // released first
   const needRelease = S.config.releaseRequired;
   $('#insideGrid').innerHTML = list.length ? list.map(v => {
-    const os = Date.now() - v.inTime > over, rel = v.status === 'Released';
+    const os = !!v.inTime && Date.now() - v.inTime > over, rel = v.status === 'Released';
     const B = (act, cls, icon, label) => '<button class="btn btn-sm ' + cls + '" data-act="' + act + '" data-id="' + esc(v.id) + '"><i class="bi ' + icon + '"></i> ' + label + '</button>';
     const btns = [];
     if (rel && isSecurity()) btns.push('<button class="btn btn-sm btn-danger" data-out="' + esc(v.id) + '"><i class="bi bi-box-arrow-right"></i> Check-out</button>');
@@ -717,16 +819,16 @@ function renderInside() {
     return '<div class="col"><div class="card vis-card h-100' + (rel ? ' released' : os ? ' overstay' : '') + '"><div class="card-body d-flex gap-3">' +
       '<img class="ph cursor" data-photo="' + esc(v.id) + '" data-view="' + esc(v.id) + '" alt="">' +
       '<div class="flex-grow-1 min-w-0">' +
-        '<div class="d-flex justify-content-between gap-2"><span class="fw-bold text-truncate">' + esc(v.name) + '</span><span class="small text-primary fw-semibold text-nowrap">' + esc(v.id) + '</span></div>' +
+        '<div class="d-flex justify-content-between gap-2"><span class="v-name text-truncate">' + esc(v.name) + '</span><span class="v-id">' + esc(v.id) + '</span></div>' +
         '<div class="small text-muted text-truncate"><i class="bi bi-telephone"></i> ' + esc(v.phone) + (v.company ? ' · ' + esc(v.company) : '') + '</div>' +
         '<div class="small text-truncate"><i class="bi bi-person-workspace"></i> ' + esc(v.leadManager) + ' · ' + esc(v.visitType) + '</div>' +
         '<div class="small mt-1"><i class="bi bi-box-arrow-in-right"></i> ' + fmtTime(v.inTime) + ' &nbsp; <i class="bi bi-stopwatch"></i> <span class="live-dur" data-in="' + v.inTime + '">' + liveDur(v.inTime) + '</span>' +
-          (os && !rel ? ' <span class="badge bg-danger">Overstay</span>' : '') + '</div>' +
+          (os && !rel ? ' <span class="pill st-rejected">Overstay</span>' : '') + '</div>' +
         state +
         '<div class="d-flex flex-wrap gap-2 mt-2">' + btns.join('') +
           (hasGeo(v.lat, v.lng) ? '<a class="btn btn-sm btn-outline-secondary" target="_blank" href="' + mapUrl(v.lat, v.lng) + '"><i class="bi bi-geo-alt"></i></a>' : '') +
         '</div></div></div></div></div>';
-  }).join('') : '<div class="col-12"><div class="card"><div class="card-body text-center text-muted py-5"><i class="bi bi-emoji-smile fs-1"></i><div>No visitors on premises right now</div></div></div></div>';
+  }).join('') : '<div class="col-12"><div class="empty"><i class="bi bi-door-closed"></i><b>No one on premises</b>Visitors appear here after security admits them.</div></div>';
   lazyPhotos($('#insideGrid'));
 }
 
@@ -775,8 +877,13 @@ function openCheckout(v) {
   if (!onPremises(v)) { toast(v.id + ' is ' + v.status + ' – cannot check out', 'warning'); return; }
   if (v.status === 'Inside' && S.config.releaseRequired) {
     if (S.user.role !== 'Admin') { toast(v.name + ' is not released yet by ' + v.leadManager + '. Tap "Remind host" or call them.', 'warning'); return; }
-    if (!confirm(v.name + ' has NOT been released by ' + v.leadManager + '.\nCheck out anyway (admin override)?')) return;
+    askConfirm('Force check-out?', v.name + ' has NOT been released by ' + v.leadManager + '. Check out anyway as an admin override?', 'Check out', 'btn-danger', 'bi-exclamation-triangle')
+      .then(yes => { if (yes) openCheckoutNow(v); });
+    return;
   }
+  openCheckoutNow(v);
+}
+function openCheckoutNow(v) {
   coStop();
   Object.assign(CO, { v: v, raw: null, rawTime: null, photo: null, geo: null, busy: false });
   $('#coId').textContent = v.id;
@@ -1075,11 +1182,11 @@ function loadAdmin() {
 function renderAdmin() {
   const a = S.admin;
   $('#usersTable').innerHTML = '<thead class="table-light"><tr><th>Username</th><th>Name</th><th>Role</th><th>Employee</th><th>Status</th><th></th></tr></thead><tbody>' +
-    a.users.map((u, i) => '<tr><td class="fw-semibold">' + esc(u.username) + '</td><td>' + esc(u.name) + '</td><td><span class="badge bg-' + (u.role === 'Admin' ? 'danger' : u.role === 'Guard' ? 'primary' : 'secondary') + '">' + esc(u.role) + '</span></td><td>' + esc(u.leadManager || '—') + '</td>' +
-      '<td>' + (u.active ? '<span class="badge bg-success">Active</span>' : '<span class="badge bg-light text-dark">Inactive</span>') + '</td><td class="text-end"><button class="btn btn-sm btn-outline-primary py-0" data-edit-user="' + i + '"><i class="bi bi-pencil"></i></button></td></tr>').join('') + '</tbody>';
+    a.users.map((u, i) => '<tr><td class="fw-semibold">' + esc(u.username) + '</td><td>' + esc(u.name) + '</td><td><span class="pill ' + (u.role === 'Admin' ? 'st-rejected' : u.role === 'Guard' ? 'st-inside' : 'st-cancelled') + '">' + esc(u.role) + '</span></td><td>' + esc(u.leadManager || '—') + '</td>' +
+      '<td>' + (u.active ? '<span class="pill st-approved">Active</span>' : '<span class="pill st-cancelled">Inactive</span>') + '</td><td class="text-end"><button class="btn btn-sm btn-outline-primary py-0" data-edit-user="' + i + '"><i class="bi bi-pencil"></i></button></td></tr>').join('') + '</tbody>';
   $('#lmTable').innerHTML = '<thead class="table-light"><tr><th>Employee Name</th><th>Department</th><th>Phone</th><th>Email</th><th>Status</th><th></th></tr></thead><tbody>' +
     a.leadManagers.map((l, i) => '<tr><td class="fw-semibold">' + esc(l.name) + '</td><td>' + esc(l.department) + '</td><td>' + esc(l.phone) + '</td><td>' + esc(l.email) + '</td>' +
-      '<td>' + (l.active ? '<span class="badge bg-success">Active</span>' : '<span class="badge bg-light text-dark">Inactive</span>') + '</td><td class="text-end"><button class="btn btn-sm btn-outline-primary py-0" data-edit-lm="' + i + '"><i class="bi bi-pencil"></i></button></td></tr>').join('') + '</tbody>';
+      '<td>' + (l.active ? '<span class="pill st-approved">Active</span>' : '<span class="pill st-cancelled">Inactive</span>') + '</td><td class="text-end"><button class="btn btn-sm btn-outline-primary py-0" data-edit-lm="' + i + '"><i class="bi bi-pencil"></i></button></td></tr>').join('') + '</tbody>';
   const sf = $('#settingsForm');
   Object.keys(a.settings).forEach(k => { if (sf.elements[k]) sf.elements[k].value = a.settings[k]; });
   if (!sf.elements.ID_PREFIX.value) sf.elements.ID_PREFIX.value = 'U2-VIS';
@@ -1193,8 +1300,22 @@ function bindUI() {
     api('login', $('#loginUser').value, $('#loginPass').value).then(r => { btnBusy(btn, false); $('#loginPass').value = ''; startApp(r); })
       .catch(err => { btnBusy(btn, false); $('#loginErr').textContent = err.message; $('#loginErr').classList.remove('d-none'); });
   });
-  $('#btnLogout').addEventListener('click', e => { e.preventDefault(); api('logout', S.token).catch(() => {}); forceLogout(); });
-  $('#btnChangePw').addEventListener('click', e => { e.preventDefault(); $('#pwForm').reset(); modal('pwModal').show(); });
+  // sign out – sidebar, top bar (desktop) and the profile sheet
+  $$('.js-signout').forEach(b => b.addEventListener('click', e => { e.preventDefault(); signOut(); }));
+  $('#pwEye').addEventListener('click', () => {
+    const i = $('#loginPass'), show = i.type === 'password';
+    i.type = show ? 'text' : 'password';
+    $('#pwEye').innerHTML = '<i class="bi ' + (show ? 'bi-eye-slash' : 'bi-eye') + '"></i>';
+  });
+  $('#btnChangePw').addEventListener('click', e => {
+    e.preventDefault();
+    const sh = bootstrap.Offcanvas.getInstance($('#meSheet')); if (sh) sh.hide();
+    $('#pwForm').reset(); modal('pwModal').show();
+  });
+  $('#btnRefreshAll').addEventListener('click', () => {
+    const sh = bootstrap.Offcanvas.getInstance($('#meSheet')); if (sh) sh.hide();
+    S.photoCache = {}; refreshConfigAfterAdmin(); refreshInsideBadge(); if (S.page) go(S.page);
+  });
   $('#pwForm').addEventListener('submit', e => {
     e.preventDefault(); const f = e.target;
     if (f.nw.value !== f.nw2.value) { toast('New passwords do not match', 'warning'); return; }
@@ -1203,6 +1324,7 @@ function bindUI() {
 
   // navigation (delegated)
   document.addEventListener('click', e => {
+    if (e.target.closest('[data-me]')) { e.preventDefault(); bootstrap.Offcanvas.getOrCreateInstance($('#meSheet')).show(); return; }
     const nav = e.target.closest('[data-page]');
     if (nav) { e.preventDefault(); go(nav.dataset.page); return; }
     const act = e.target.closest('[data-act]');
@@ -1228,7 +1350,11 @@ function bindUI() {
     const rs = e.target.closest('[data-restore]');
     if (rs) { rs.disabled = true; api('restoreVisitor', S.token, rs.dataset.restore).then(l => { renderBin(l); toast(rs.dataset.restore + ' restored'); }).catch(er => { rs.disabled = false; toast(er.message, 'danger'); }); return; }
     const pg = e.target.closest('[data-purge]');
-    if (pg) { if (!confirm('Delete ' + pg.dataset.purge + ' forever? This cannot be undone from the app.')) return; api('purgeVisitor', S.token, pg.dataset.purge).then(renderBin).catch(er => toast(er.message, 'danger')); return; }
+    if (pg) {
+      askConfirm('Delete ' + pg.dataset.purge + ' forever?', 'This cannot be undone from the app.', 'Delete forever', 'btn-danger', 'bi-trash')
+        .then(yes => { if (yes) api('purgeVisitor', S.token, pg.dataset.purge).then(l => { renderBin(l); toast(pg.dataset.purge + ' deleted'); }).catch(er => toast(er.message, 'danger')); });
+      return;
+    }
     const sc = e.target.closest('[data-scan]');
     if (sc) { scanBackupUI(sc.dataset.scan, sc.dataset.name); return; }
   });

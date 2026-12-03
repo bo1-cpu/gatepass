@@ -87,7 +87,7 @@ const DEFAULT_SETTINGS = [
   ['BACKUP_FOLDER_ID', '']
 ];
 
-const SESSION_HOURS = 6;
+const SESSION_HOURS = 12;          // sliding: extended automatically while the app is in use
 const STATUS_PENDING = 'Pending Approval';
 const STATUS_APPROVED = 'Approved';
 const STATUS_REJECTED = 'Rejected';
@@ -106,9 +106,9 @@ function doGet(e) {
   if (p.v && p.t) {
     const t = HtmlService.createTemplateFromFile('Action');
     t.vid = String(p.v); t.tok = String(p.t); t.act = String(p.a || '');
+    // DEFAULT (no framing): the approve/reject page must not be embeddable by other sites (click-jacking)
     return t.evaluate().setTitle('Visitor approval')
-      .addMetaTag('viewport', 'width=device-width, initial-scale=1')
-      .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+      .addMetaTag('viewport', 'width=device-width, initial-scale=1');
   }
   return HtmlService.createTemplateFromFile('Index')
     .evaluate()
@@ -233,6 +233,7 @@ function setup() {
   backupFolder_();
 
   PropertiesService.getScriptProperties().setProperty('SCHEMA_VERSION', SCHEMA_VERSION);
+  usersChanged_();
   log_('system', 'SETUP', 'Setup completed');
   try {
     SpreadsheetApp.getUi().alert('✅ Setup complete.\n\nDefault login → admin / admin123 (only created on first setup)\nDaily backup is scheduled.\n\nNext: Deploy > New deployment (or Manage deployments > New version).');
@@ -312,10 +313,29 @@ function sheet_(name) {
   if (!sh) throw new Error('Sheet "' + name + '" missing. Run setup() first.');
   return sh;
 }
-function tz_() { return Session.getScriptTimeZone() || 'Asia/Kolkata'; }
+/* ---------- per-request memo (each API call is a fresh execution, so this never goes stale between calls) ---------- */
+const MEMO_ = {};
+function memo_(key, fn) { if (!(key in MEMO_)) MEMO_[key] = fn(); return MEMO_[key]; }
+function invalidate_() {
+  Array.prototype.slice.call(arguments).forEach(k => delete MEMO_[k]);
+  if (Array.prototype.indexOf.call(arguments, 'visitors') >= 0) { try { CacheService.getScriptCache().remove('COUNTS'); } catch (e) {} }
+}
+
+let TZ_ = null, TZ_OFF_ = null;
+function tz_() { return TZ_ || (TZ_ = Session.getScriptTimeZone() || 'Asia/Kolkata'); }
 function fmt_(d, p) { return Utilities.formatDate(d, tz_(), p); }
-function dayKey_(d) { return fmt_(d, 'yyyy-MM-dd'); }
-function monthKey_(d) { return fmt_(d, 'yyyy-MM'); }
+/** Fast day/month keys: Utilities.formatDate is slow when called for every row, so shift by the zone offset instead. */
+function tzOffMs_() {
+  if (TZ_OFF_ === null) {
+    const z = fmt_(new Date(), 'Z');                                   // e.g. +0530
+    const sign = z[0] === '-' ? -1 : 1;
+    TZ_OFF_ = sign * (parseInt(z.substr(1, 2), 10) * 60 + parseInt(z.substr(3, 2), 10)) * 60000;
+  }
+  return TZ_OFF_;
+}
+function dayKey_(d) { return new Date((d instanceof Date ? d.getTime() : d) + tzOffMs_()).toISOString().slice(0, 10); }
+function monthKey_(d) { return new Date((d instanceof Date ? d.getTime() : d) + tzOffMs_()).toISOString().slice(0, 7); }
+function escHtml_(v) { return str_(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function str_(v) { return v === null || v === undefined ? '' : String(v).trim(); }
 function yes_(v) { return /^(yes|true|y|1)$/i.test(str_(v)); }
 function num_(v) { const n = parseFloat(v); return isNaN(n) ? '' : n; }
@@ -332,13 +352,16 @@ function log_(user, action, details) {
 }
 
 function getSettingsMap_() {
-  const sh = ss_().getSheetByName(SH.SETTINGS);
-  const map = {};
-  if (!sh || sh.getLastRow() < 2) return map;
-  sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues().forEach(r => { if (r[0]) map[str_(r[0])] = str_(r[1]); });
-  return map;
+  return memo_('settings', () => {
+    const sh = ss_().getSheetByName(SH.SETTINGS);
+    const map = {};
+    if (!sh || sh.getLastRow() < 2) return map;
+    sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues().forEach(r => { if (r[0]) map[str_(r[0])] = str_(r[1]); });
+    return map;
+  });
 }
 function saveSettingValue_(key, value) {
+  invalidate_('settings', 'config');
   const sh = sheet_(SH.SETTINGS);
   const last = sh.getLastRow();
   if (last > 1) {
@@ -352,6 +375,9 @@ function saveSettingValue_(key, value) {
 function list_(s) { return str_(s).split(',').map(x => x.trim()).filter(String); }
 
 function getConfig_() {
+  return memo_('config', buildConfig_);
+}
+function buildConfig_() {
   const s = getSettingsMap_();
   return {
     companyName: s.COMPANY_NAME || 'Visitor Gate Pass',
@@ -373,15 +399,23 @@ function getConfig_() {
 /* ============================================================
  *  AUTH / SESSIONS
  * ============================================================ */
+/** Users list. Cached for 2 minutes so every API call does not have to read the Users sheet. */
 function readUsers_() {
-  const sh = sheet_(SH.USERS);
-  if (sh.getLastRow() < 2) return [];
-  return sh.getRange(2, 1, sh.getLastRow() - 1, U_HEADERS.length).getValues().map((r, i) => ({
-    row: i + 2, username: str_(r[0]).toLowerCase(), hash: str_(r[1]), salt: str_(r[2]),
-    name: str_(r[3]), role: str_(r[4]) || 'User', leadManager: str_(r[5]), active: yes_(r[6]),
-    created: toMs_(r[7])
-  })).filter(u => u.username);
+  return memo_('users', () => {
+    const cache = CacheService.getScriptCache();
+    const hit = cache.get('USERS');
+    if (hit) { try { return JSON.parse(hit); } catch (e) {} }
+    const sh = sheet_(SH.USERS);
+    const list = sh.getLastRow() < 2 ? [] : sh.getRange(2, 1, sh.getLastRow() - 1, U_HEADERS.length).getValues().map((r, i) => ({
+      row: i + 2, username: str_(r[0]).toLowerCase(), hash: str_(r[1]), salt: str_(r[2]),
+      name: str_(r[3]), role: str_(r[4]) || 'User', leadManager: str_(r[5]), active: yes_(r[6]),
+      created: toMs_(r[7])
+    })).filter(u => u.username);
+    try { cache.put('USERS', JSON.stringify(list), 120); } catch (e) {}
+    return list;
+  });
 }
+function usersChanged_() { invalidate_('users'); try { CacheService.getScriptCache().remove('USERS'); } catch (e) {} }
 
 function login(username, password) {
   ensureSchema_();
@@ -398,11 +432,11 @@ function login(username, password) {
     throw new Error('Invalid username or password.');
   }
   cache.remove(failKey);
-  const token = Utilities.getUuid() + Utilities.getUuid().slice(0, 8);
-  const sess = { username: u.username, name: u.name, role: u.role, leadManager: u.leadManager };
-  cache.put('S_' + token, JSON.stringify(sess), SESSION_HOURS * 3600);
+  const token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+  saveSession_(token, { username: u.username, exp: Date.now() + SESSION_HOURS * 3600000 });
+  cleanSessions_();
   log_(u.username, 'LOGIN', u.role);
-  return { token: token, user: sess, config: getConfig_() };
+  return { token: token, user: publicUser_(u), config: getConfig_() };
 }
 
 function resume(token) {
@@ -411,19 +445,59 @@ function resume(token) {
   return { token: token, user: sess, config: getConfig_() };
 }
 
+/** Sign out: the token stops working everywhere immediately. */
 function logout(token) {
-  CacheService.getScriptCache().remove('S_' + token);
+  token = str_(token);
+  if (!token) return true;
+  try { CacheService.getScriptCache().remove('S_' + token); } catch (e) {}
+  try { PropertiesService.getScriptProperties().deleteProperty('S_' + token); } catch (e) {}
   return true;
 }
 
+/* Sessions live in the script cache (fast) with a copy in script properties, because the cache
+   can drop entries early under load – that used to sign people out at random. */
+function saveSession_(token, s) {
+  const raw = JSON.stringify(s);
+  const ttl = Math.max(60, Math.min(21600, Math.round((s.exp - Date.now()) / 1000)));
+  try { CacheService.getScriptCache().put('S_' + token, raw, ttl); } catch (e) {}
+  PropertiesService.getScriptProperties().setProperty('S_' + token, raw);
+}
+function readSession_(token) {
+  if (!token || !/^[a-f0-9-]{20,90}$/i.test(String(token))) return null;
+  let raw = null;
+  try { raw = CacheService.getScriptCache().get('S_' + token); } catch (e) {}
+  let fromProps = false;
+  if (!raw) { raw = PropertiesService.getScriptProperties().getProperty('S_' + token); fromProps = !!raw; }
+  if (!raw) return null;
+  let s; try { s = JSON.parse(raw); } catch (e) { return null; }
+  if (!s || !s.username) return null;
+  if (!s.exp) s.exp = Date.now() + SESSION_HOURS * 3600000;          // sessions made by older versions
+  if (s.exp < Date.now()) { logout(token); return null; }
+  // sliding expiry: extend when less than half the time is left (keeps a guard on a long shift signed in)
+  if (s.exp - Date.now() < SESSION_HOURS * 1800000) { s.exp = Date.now() + SESSION_HOURS * 3600000; saveSession_(token, s); }
+  else if (fromProps) { try { CacheService.getScriptCache().put('S_' + token, raw, Math.min(21600, Math.round((s.exp - Date.now()) / 1000))); } catch (e) {} }
+  return s;
+}
+/** Remove expired sessions (runs at login, at most once an hour). */
+function cleanSessions_() {
+  const cache = CacheService.getScriptCache();
+  if (cache.get('SESS_CLEAN')) return;
+  cache.put('SESS_CLEAN', '1', 3600);
+  const props = PropertiesService.getScriptProperties(), all = props.getProperties(), now = Date.now();
+  Object.keys(all).forEach(k => {
+    if (k.indexOf('S_') !== 0) return;
+    try { const s = JSON.parse(all[k]); if (!s.exp || s.exp < now) props.deleteProperty(k); } catch (e) { props.deleteProperty(k); }
+  });
+}
+function publicUser_(u) { return { username: u.username, name: u.name, role: u.role, leadManager: u.leadManager }; }
+
 function auth_(token, adminOnly) {
-  const raw = token ? CacheService.getScriptCache().get('S_' + token) : null;
-  if (!raw) throw new Error('SESSION_EXPIRED');
-  const sess = JSON.parse(raw);
-  // re-check user still active (cheap enough for small user lists)
-  const u = readUsers_().find(x => x.username === sess.username);
+  const s = readSession_(str_(token));
+  if (!s) throw new Error('SESSION_EXPIRED');
+  // re-check the user is still active and pick up role changes made by an admin
+  const u = readUsers_().find(x => x.username === s.username);
   if (!u || !u.active) { logout(token); throw new Error('SESSION_EXPIRED'); }
-  sess.role = u.role; sess.leadManager = u.leadManager; sess.name = u.name;
+  const sess = publicUser_(u);
   if (adminOnly && sess.role !== 'Admin') throw new Error('Access denied: Admin only.');
   return sess;
 }
@@ -440,6 +514,7 @@ function changePassword(token, oldPw, newPw) {
   if (hash_(str_(oldPw), u.salt) !== u.hash) throw new Error('Current password is incorrect.');
   const salt = Utilities.getUuid();
   sheet_(SH.USERS).getRange(u.row, 2, 1, 2).setValues([[hash_(newPw, salt), salt]]);
+  usersChanged_();
   log_(sess.username, 'CHANGE_PASSWORD', '');
   return true;
 }
@@ -447,7 +522,8 @@ function changePassword(token, oldPw, newPw) {
 /* ============================================================
  *  VISITOR DATA
  * ============================================================ */
-function readVisitors_() {
+function readVisitors_() { return memo_('visitors', readVisitorsNow_); }
+function readVisitorsNow_() {
   const sh = sheet_(SH.VISITORS);
   const last = sh.getLastRow();
   if (last < 2) return [];
@@ -522,9 +598,8 @@ function savePhoto_(dataUrl, name) {
   if (!m) throw new Error('Invalid photo data.');
   const blob = Utilities.newBlob(Utilities.base64Decode(m[2]), m[1], name + '.jpg');
   if (blob.getBytes().length > 4 * 1024 * 1024) throw new Error('Photo too large (max 4 MB).');
-  const file = photoFolder_().createFile(blob);
-  try { file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (e) { /* domain policy may block – app still works */ }
-  return file;
+  // Not shared publicly: the app loads photos through getPhoto() and emails attach the image itself.
+  return photoFolder_().createFile(blob);
 }
 
 function reverseGeocode_(lat, lng) {
@@ -538,16 +613,19 @@ function reverseGeocode_(lat, lng) {
 
 /** Autofill for returning visitors */
 function lookupByPhone(token, phone) {
-  auth_(token);
+  const sess = auth_(token);
   phone = cleanPhone_(phone);
   if (phone.length < 6) return null;
   const all = readVisitors_().filter(v => cleanPhone_(v.phone) === phone);
+  // an employee only gets autofill from visits made to them (no browsing other people's visitors)
+  const seen = all.filter(v => canSee_(sess, v));
   if (!all.length) return null;
-  const v = all[all.length - 1];
+  if (!seen.length) return { visits: all.length, inside: all.some(x => ACTIVE.indexOf(x.status) >= 0), lastVisit: '' };
+  const v = seen[seen.length - 1];
   return {
     name: v.name, email: str_(v.email), company: str_(v.company), address: str_(v.address),
     idType: str_(v.idType), idNo: str_(v.idNo), vehicleNo: str_(v.vehicleNo),
-    visits: all.length, lastVisit: v.inTime,
+    visits: all.length, lastVisit: v.at || v.inTime,
     inside: all.some(x => ACTIVE.indexOf(x.status) >= 0)
   };
 }
@@ -603,6 +681,10 @@ function registerVisitor(token, d) {
   lock.waitLock(30000);
   let id, row;
   try {
+    // re-check inside the lock: two taps / two guards sending the same visitor at the same moment
+    invalidate_('visitors');
+    const dup = readVisitors_().find(v => cleanPhone_(v.phone) === phone && ACTIVE.indexOf(v.status) >= 0);
+    if (dup) throw new Error('This visitor already has an active visit (' + dup.id + ' – ' + dup.status + ').');
     id = nextVisitorId_();
     row = {
       id: id, name: name, phone: phone, email: str_(d.email), company: str_(d.company), address: str_(d.address),
@@ -621,6 +703,10 @@ function registerVisitor(token, d) {
     ensureCols_(sh, V_HEADERS.length);
     sh.appendRow(V_KEYS.map(k => row[k]));
     SpreadsheetApp.flush();
+    invalidate_('visitors');
+  } catch (e) {
+    if (file) { try { file.setTrashed(true); } catch (x) {} }        // don't leave an orphan photo in Drive
+    throw e;
   } finally { lock.releaseLock(); }
   if (file) { try { file.setName(id.replace(/\//g, '_') + '_' + name.replace(/[^\w ]/g, '') + '.jpg'); } catch (e) {} }
   if (ref) cache.put('REF_' + ref, id, 3600);
@@ -648,8 +734,15 @@ function findRow_(id) {
   const v = { row: rowNo }; V_KEYS.forEach((k, j) => v[k] = r[j]);
   return { sh: sh, rowNo: rowNo, v: v };
 }
+/** Write several fields of one row with a single read + single write (was one call per cell). */
 function setCells_(sh, rowNo, obj) {
-  Object.keys(obj).forEach(k => sh.getRange(rowNo, VC[k]).setValue(obj[k]));
+  const cols = Object.keys(obj).map(k => VC[k]);
+  const c1 = Math.min.apply(null, cols), c2 = Math.max.apply(null, cols);
+  const rng = sh.getRange(rowNo, c1, 1, c2 - c1 + 1);
+  const vals = rng.getValues()[0];
+  Object.keys(obj).forEach(k => { vals[VC[k] - c1] = obj[k]; });
+  rng.setValues([vals]);
+  invalidate_('visitors');
 }
 function isHost_(sess, v) { return sess.role === 'User' && !!sess.leadManager && sess.leadManager === v.leadManager; }
 
@@ -762,17 +855,26 @@ function getGate(token) {
 }
 
 /** Small counts for badges / live alerts */
+/** Polled every 20 s by every open app, so the totals are computed once and shared for 15 s
+    (cleared instantly whenever a visitor record changes). */
 function getCounts(token) {
   const sess = auth_(token);
-  const c = { pending: 0, approved: 0, inside: 0, released: 0, myPending: 0, myInside: 0 };
-  readVisitors_().forEach(v => {
-    if (!canSee_(sess, v)) return;
-    if (v.status === STATUS_PENDING) c.pending++;
-    else if (v.status === STATUS_APPROVED) c.approved++;
-    else if (v.status === STATUS_IN) c.inside++;
-    else if (v.status === STATUS_RELEASED) c.released++;
-  });
-  return c;
+  const cache = CacheService.getScriptCache();
+  let t = null;
+  try { t = JSON.parse(cache.get('COUNTS') || 'null'); } catch (e) {}
+  if (!t) {
+    const blank = () => ({ pending: 0, approved: 0, inside: 0, released: 0 });
+    t = { all: blank(), by: {} };
+    const KEY = {}; KEY[STATUS_PENDING] = 'pending'; KEY[STATUS_APPROVED] = 'approved'; KEY[STATUS_IN] = 'inside'; KEY[STATUS_RELEASED] = 'released';
+    readVisitors_().forEach(v => {
+      const k = KEY[v.status]; if (!k) return;
+      t.all[k]++;
+      const lm = str_(v.leadManager); (t.by[lm] || (t.by[lm] = blank()))[k]++;
+    });
+    try { cache.put('COUNTS', JSON.stringify(t), 15); } catch (e) {}
+  }
+  if (sess.role === 'Admin' || sess.role === 'Guard') return t.all;
+  return t.by[sess.leadManager] || { pending: 0, approved: 0, inside: 0, released: 0 };
 }
 
 /* ---------- email to the Person to Meet ---------- */
@@ -788,7 +890,7 @@ function emailHost_(v, kind, cfg, photoFile) {
     if (!lm || !lm.email) return false;
     if (!str_(v.actToken) && kind !== 'arrived') {          // records created before v3.0 have no link key yet
       v.actToken = Utilities.getUuid().replace(/-/g, '');
-      try { const f = findRow_(v.id); f.sh.getRange(f.rowNo, VC.actToken).setValue(v.actToken); } catch (e) {}
+      try { const f = findRow_(v.id); f.sh.getRange(f.rowNo, VC.actToken).setValue(v.actToken); invalidate_('visitors'); } catch (e) {}
     }
     const url = actionUrl_(v);
     const btn = (label, href, color) => '<a href="' + href + '" style="display:inline-block;padding:12px 22px;margin:4px 6px 4px 0;background:' + color +
@@ -799,20 +901,20 @@ function emailHost_(v, kind, cfg, photoFile) {
        ['Purpose', v.purpose], ['Persons', v.persons], ['Vehicle', v.vehicleNo],
        [kind === 'release' ? 'Entered at' : 'Arrived at', when ? fmt_(new Date(v.inTime || when), 'dd-MMM-yyyy hh:mm a') : '']]
         .filter(r => r[1] !== '' && r[1] !== undefined)
-        .map(r => '<tr><td style="color:#666">' + r[0] + '</td><td><b>' + r[1] + '</b></td></tr>').join('') + '</table>';
+        .map(r => '<tr><td style="color:#666">' + r[0] + '</td><td><b>' + escHtml_(r[1]) + '</b></td></tr>').join('') + '</table>';
     let subject, body;
     if (kind === 'approve') {
       subject = 'Approval needed: ' + v.name + ' is waiting at the gate (' + v.id + ')';
-      body = '<p>Hello ' + lm.name + ',</p><p><b>' + v.name + '</b> has come to meet you at <b>' + cfg.companyName + '</b> and is <b>waiting at the gate</b>. Security will let them in only after you approve.</p>' +
+      body = '<p>Hello ' + escHtml_(lm.name) + ',</p><p><b>' + escHtml_(v.name) + '</b> has come to meet you at <b>' + escHtml_(cfg.companyName) + '</b> and is <b>waiting at the gate</b>. Security will let them in only after you approve.</p>' +
         details + (url ? '<p>' + btn('✔ Approve entry', url + '&a=approve', '#16a34a') + btn('✖ Reject', url + '&a=reject', '#dc2626') + '</p>' : '');
     } else if (kind === 'release') {
       subject = v.name + ' is now inside – release when done (' + v.id + ')';
-      body = '<p>Hello ' + lm.name + ',</p><p><b>' + v.name + '</b> has entered the premises to meet you.</p>' + details +
+      body = '<p>Hello ' + escHtml_(lm.name) + ',</p><p><b>' + escHtml_(v.name) + '</b> has entered the premises to meet you.</p>' + details +
         '<p>When the work is completed, tap <b>Release visitor</b> so security can do the check-out.</p>' +
         (url ? '<p>' + btn('Release visitor', url + '&a=release', '#2563eb') + '</p>' : '');
     } else {
       subject = 'Visitor arrived: ' + v.name + ' (' + v.id + ')';
-      body = '<p>Hello ' + lm.name + ',</p><p>A visitor has arrived for you at <b>' + cfg.companyName + '</b>.</p>' + details;
+      body = '<p>Hello ' + escHtml_(lm.name) + ',</p><p>A visitor has arrived for you at <b>' + escHtml_(cfg.companyName) + '</b>.</p>' + details;
     }
     const opts = { to: lm.email, subject: subject, htmlBody: body + '<p style="color:#888;font-size:12px">The visitor photo is attached. Do not forward this email – the buttons work without a login.</p>' };
     try { const pf = photoFile || (v.photoId ? DriveApp.getFileById(v.photoId) : null); if (pf) opts.attachments = [pf.getBlob().setName(v.id.replace(/\//g, '_') + '.jpg')]; } catch (e) {}
@@ -966,7 +1068,7 @@ function getDashboard(token) {
     { key: 'today', label: "Today's Visitors", value: todayList.length, icon: 'bi-calendar-check', color: 'primary' },
     { key: 'inside', label: 'Currently Inside', value: inside.length, icon: 'bi-door-open', color: 'success' },
     { key: 'outToday', label: 'Checked Out Today', value: outToday.length, icon: 'bi-box-arrow-right', color: 'secondary' },
-    { key: 'overstay', label: 'Overstay (>' + cfg.overstayHours + 'h)', value: inside.filter(v => now - v.inTime > overMs).length, icon: 'bi-exclamation-triangle', color: 'danger' },
+    { key: 'overstay', label: 'Overstay (>' + cfg.overstayHours + 'h)', value: inside.filter(v => v.inTime && now - v.inTime > overMs).length, icon: 'bi-exclamation-triangle', color: 'danger' },
     { key: 'newToday', label: 'New Today', value: todayList.filter(v => v.category === 'New').length, icon: 'bi-person-plus', color: 'info' },
     { key: 'repeatToday', label: 'Repeat Today', value: todayList.filter(v => v.category === 'Existing').length, icon: 'bi-arrow-repeat', color: 'warning' },
     { key: 'persons', label: 'Persons Today', value: todayList.reduce((a, v) => a + (Number(v.persons) || 1), 0), icon: 'bi-people', color: 'dark' },
@@ -1064,16 +1166,20 @@ function getReport(token, type, from, to) {
 function exportVisitorsToSheet(token, f) {
   const sess = auth_(token);
   const res = getVisitors(token, Object.assign({}, f, { limit: 100000 }));
-  const headers = V_HEADERS.filter((h, i) => ['photoUrl', 'outPhotoUrl'].indexOf(V_KEYS[i]) < 0);
-  const keys = V_KEYS.filter(k => ['photoUrl', 'outPhotoUrl'].indexOf(k) < 0);
-  const data = res.rows.map(v => keys.map(k => (k === 'inTime' || k === 'outTime') && v[k] ? new Date(v[k]) : v[k]));
+  const SKIP = ['photoUrl', 'outPhotoUrl', 'actToken'];                     // links/keys are never exported
+  const TIME = ['inTime', 'outTime', 'regTime', 'decisionTime', 'relTime'];
+  const headers = V_HEADERS.filter((h, i) => SKIP.indexOf(V_KEYS[i]) < 0);
+  const keys = V_KEYS.filter(k => SKIP.indexOf(k) < 0);
+  const data = res.rows.map(v => keys.map(k => TIME.indexOf(k) >= 0 ? (v[k] ? new Date(v[k]) : '') : (v[k] === undefined || v[k] === null ? '' : v[k])));
   const name = 'Visitor Export ' + fmt_(new Date(), 'dd-MMM-yyyy HH:mm');
   const ss = SpreadsheetApp.create(name);
   const sh = ss.getSheets()[0];
   ensureCols_(sh, headers.length);
   sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold').setBackground('#1e3a8a').setFontColor('#fff');
   if (data.length) sh.getRange(2, 1, data.length, headers.length).setValues(data);
+  TIME.forEach(k => { const c = keys.indexOf(k) + 1; if (c > 0 && data.length) sh.getRange(2, c, data.length, 1).setNumberFormat('dd-MMM-yyyy hh:mm AM/PM'); });
   sh.setFrozenRows(1);
+  shareInDomain_(ss.getId());
   log_(sess.username, 'EXPORT_SHEET', data.length + ' rows');
   return { url: ss.getUrl(), rows: data.length };
 }
@@ -1087,19 +1193,27 @@ function exportReportToSheet(token, type, from, to) {
   sh.getRange(1, 1, all.length, rep.columns.length).setValues(all);
   sh.getRange(1, 1, 1, rep.columns.length).setFontWeight('bold').setBackground('#1e3a8a').setFontColor('#fff');
   if (rep.totals) sh.getRange(all.length, 1, 1, rep.columns.length).setFontWeight('bold');
+  shareInDomain_(ss.getId());
   log_(sess.username, 'EXPORT_REPORT', type);
   return { url: ss.getUrl() };
+}
+
+/** Exports are created in the script owner's Drive. Let colleagues in the company domain open the link. */
+function shareInDomain_(fileId) {
+  try { DriveApp.getFileById(fileId).setSharing(DriveApp.Access.DOMAIN_WITH_LINK, DriveApp.Permission.VIEW); } catch (e) {}
 }
 
 /* ============================================================
  *  ADMIN
  * ============================================================ */
 function readLeadManagers_() {
-  const sh = ss_().getSheetByName(SH.LM);
-  if (!sh || sh.getLastRow() < 2) return [];
-  return sh.getRange(2, 1, sh.getLastRow() - 1, LM_HEADERS.length).getValues().map((r, i) => ({
-    row: i + 2, name: str_(r[0]), department: str_(r[1]), phone: str_(r[2]), email: str_(r[3]), active: yes_(r[4])
-  })).filter(l => l.name);
+  return memo_('lms', () => {
+    const sh = ss_().getSheetByName(SH.LM);
+    if (!sh || sh.getLastRow() < 2) return [];
+    return sh.getRange(2, 1, sh.getLastRow() - 1, LM_HEADERS.length).getValues().map((r, i) => ({
+      row: i + 2, name: str_(r[0]), department: str_(r[1]), phone: str_(r[2]), email: str_(r[3]), active: yes_(r[4])
+    })).filter(l => l.name);
+  });
 }
 
 function getAdminData(token) {
@@ -1128,11 +1242,13 @@ function saveUser(token, u) {
       const salt = Utilities.getUuid();
       sh.getRange(existing.row, 2, 1, 2).setValues([[hash_(pw, salt), salt]]);
     }
+    usersChanged_();
     log_(sess.username, 'UPDATE_USER', username);
   } else {
     if (pw.length < 6) throw new Error('Password must be at least 6 characters.');
     const salt = Utilities.getUuid();
     sh.appendRow([username, hash_(pw, salt), salt, str_(u.name), role, str_(u.leadManager), u.active === false ? 'No' : 'Yes', new Date()]);
+    usersChanged_();
     log_(sess.username, 'CREATE_USER', username);
   }
   return getAdminData(token);
@@ -1148,6 +1264,7 @@ function saveLeadManager(token, l, originalName) {
   if (!orig && list.some(x => x.name.toLowerCase() === name.toLowerCase())) throw new Error('Employee already exists.');
   const row = [name, str_(l.department), str_(l.phone), str_(l.email), l.active === false ? 'No' : 'Yes'];
   if (orig) sh.getRange(orig.row, 1, 1, 5).setValues([row]); else sh.appendRow(row);
+  invalidate_('lms', 'config');
   log_(sess.username, orig ? 'UPDATE_LM' : 'CREATE_LM', name);
   return getAdminData(token);
 }
@@ -1181,12 +1298,14 @@ function deleteVisitor(token, id, reason) {
     const bin = sheet_(SH.BIN); ensureCols_(bin, BIN_HEADERS.length);
     bin.appendRow(row.concat([new Date(), sess.username, str_(reason)]));
     sh.deleteRow(cell.getRow());
+    invalidate_('visitors', 'bin');
   } finally { lock.releaseLock(); }
   log_(sess.username, 'DELETE', id + ' – ' + reason);
   return true;
 }
 
-function readBin_() {
+function readBin_() { return memo_('bin', readBinNow_); }
+function readBinNow_() {
   const sh = sheet_(SH.BIN);
   if (sh.getLastRow() < 2) return [];
   return sh.getRange(2, 1, sh.getLastRow() - 1, BIN_HEADERS.length).getValues().map((r, i) => {
@@ -1214,6 +1333,7 @@ function restoreVisitor(token, id) {
     if (readVisitors_().some(v => String(v.id).toUpperCase() === id)) throw new Error(id + ' already exists in Visitors.');
     appendAndSort_([item.raw]);
     sheet_(SH.BIN).deleteRow(item.row);
+    invalidate_('visitors', 'bin');
   } finally { lock.releaseLock(); }
   log_(sess.username, 'RESTORE', id);
   return getRecycleBin(token);
@@ -1222,10 +1342,14 @@ function restoreVisitor(token, id) {
 function purgeVisitor(token, id) {
   const sess = auth_(token, true);
   id = str_(id).toUpperCase();
-  const item = readBin_().find(v => String(v.id).toUpperCase() === id);
-  if (!item) throw new Error(id + ' is not in the Recycle Bin.');
-  [item.photoId, item.outPhotoId].forEach(fid => { if (fid) { try { DriveApp.getFileById(fid).setTrashed(true); } catch (e) {} } }); // stays in Drive trash 30 days
-  sheet_(SH.BIN).deleteRow(item.row);
+  const lock = LockService.getScriptLock(); lock.waitLock(30000);   // row numbers must not shift while we delete
+  try {
+    const item = readBin_().find(v => String(v.id).toUpperCase() === id);
+    if (!item) throw new Error(id + ' is not in the Recycle Bin.');
+    [item.photoId, item.outPhotoId].forEach(fid => { if (fid) { try { DriveApp.getFileById(fid).setTrashed(true); } catch (e) {} } }); // stays in Drive trash 30 days
+    sheet_(SH.BIN).deleteRow(item.row);
+    invalidate_('bin');
+  } finally { lock.releaseLock(); }
   log_(sess.username, 'PURGE', id);
   return getRecycleBin(token);
 }
@@ -1236,6 +1360,7 @@ function appendAndSort_(rows) {
   rows = rows.map(r => { r = r.slice(0, V_HEADERS.length); while (r.length < V_HEADERS.length) r.push(''); return r; });
   sh.getRange(sh.getLastRow() + 1, 1, rows.length, V_HEADERS.length).setValues(rows);
   SpreadsheetApp.flush();
+  invalidate_('visitors');
   if (sh.getLastRow() > 2) sh.getRange(2, 1, sh.getLastRow() - 1, V_HEADERS.length).sort({ column: VC.inTime, ascending: true });
 }
 

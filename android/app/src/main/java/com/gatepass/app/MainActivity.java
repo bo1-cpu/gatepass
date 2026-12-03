@@ -53,7 +53,7 @@ public class MainActivity extends Activity {
     private static final int REQ_CAMERA_FOR_PAGE = 21;
     private static final int REQ_LOCATION = 22;
     private static final int REQ_STORAGE = 23;
-    private static final int BRAND = Color.parseColor("#1E3A8A");
+    private static final int BRAND = Color.WHITE;                       // matches the app's white top bar / bottom tabs
 
     private WebView web;
     private String appUrl;
@@ -81,7 +81,7 @@ public class MainActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BRAND);
         web = new WebView(this);
-        web.setBackgroundColor(Color.parseColor("#F1F5F9"));
+        web.setBackgroundColor(Color.WHITE);
         root.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(root);
         applySystemBarPadding(root);
@@ -115,6 +115,11 @@ public class MainActivity extends Activity {
     private void applySystemBarPadding(View root) {
         if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
+            android.view.WindowInsetsController c = getWindow().getInsetsController();
+            if (c != null) {   // dark status/navigation icons on the white bars
+                int light = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                c.setSystemBarsAppearance(light, light);
+            }
             root.setOnApplyWindowInsetsListener((v, insets) -> {
                 android.graphics.Insets i = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime() | WindowInsets.Type.displayCutout());
                 v.setPadding(i.left, i.top, i.right, i.bottom);
@@ -135,11 +140,11 @@ public class MainActivity extends Activity {
 
     private void showMessagePage(String title, String text, boolean retry) {
         String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>" +
-                "<body style='font-family:sans-serif;background:#f1f5f9;margin:0;display:flex;align-items:center;justify-content:center;height:100vh'>" +
+                "<body style='font-family:sans-serif;background:#EEF2F5;margin:0;display:flex;align-items:center;justify-content:center;height:100vh'>" +
                 "<div style='background:#fff;border-radius:14px;padding:28px;max-width:320px;text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.08)'>" +
                 "<div style='font-size:42px'>" + (retry ? "&#128246;" : "&#9888;&#65039;") + "</div>" +
-                "<h3 style='margin:8px 0;color:#1e3a8a'>" + title + "</h3><p style='color:#475569'>" + text + "</p>" +
-                (retry ? "<button onclick='AndroidApp.retry()' style='background:#2563eb;color:#fff;border:0;border-radius:8px;padding:12px 28px;font-size:16px'>Try again</button>" : "") +
+                "<h3 style='margin:8px 0;color:#04588A'>" + title + "</h3><p style='color:#475569'>" + text + "</p>" +
+                (retry ? "<button onclick='AndroidApp.retry()' style='background:#04588A;color:#fff;border:0;border-radius:8px;padding:12px 28px;font-size:16px'>Try again</button>" : "") +
                 "</div></body></html>";
         web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
     }
